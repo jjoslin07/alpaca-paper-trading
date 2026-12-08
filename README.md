@@ -1,6 +1,6 @@
 # Alpaca Paper Trading Toolkit
 
-A zero-dependency toolkit for **learning swing trading with real market data** — portfolio monitoring, strategy backtesting, and rule-enforced paper trading via the [Alpaca](https://alpaca.markets) API. Built around a simple trend-pullback system sized for small accounts ($2k), cash-only, no margin.
+A zero-dependency toolkit for **learning swing trading with real market data** — portfolio monitoring, multi-strategy backtesting, and rule-enforced paper trading via the [Alpaca](https://alpaca.markets) API. Ships three long-only strategies (trend-pullback, momentum breakout, RSI mean-reversion), each runnable as its own isolated $10k virtual portfolio. Cash-only, no margin.
 
 > ⚠️ **Educational project, not financial advice.** Past performance (including backtests) does not guarantee future results. Paper trading is a simulation and does not model slippage gaps, market impact, or dividends. You are responsible for any trades you place.
 
@@ -9,9 +9,11 @@ A zero-dependency toolkit for **learning swing trading with real market data** �
 | Tool | Purpose |
 |---|---|
 | `portfolio.py` | Live portfolio report: account, positions (stocks/options/crypto), open orders, watchlist quotes |
-| `backtest.py` | Event-driven backtester for the trend-pullback strategy on 11 years of full-market data |
+| `strategies.py` | Strategy definitions shared by all tools (trend-pullback, momentum breakout, RSI mean-reversion) |
+| `backtest.py` | Event-driven backtester for any registered strategy on 11 years of full-market data |
 | `robustness.py` | Parameter sweep to check results aren't an artifact of specific settings |
-| `paper_trader.py` | Virtual $2k paper-trading account with live signals, journal, and a hard daily loss limit |
+| `compare.py` | Side-by-side comparison table of all registered strategies over identical data |
+| `paper_trader.py` | Per-strategy virtual $10k portfolios with live signals, journals, and hard daily loss limits |
 
 Everything runs on the Python 3 standard library — no pip installs.
 
@@ -60,35 +62,46 @@ Honest caveats: this window was a historic tech bull market, so it badly lagged 
 
 **Robustness:** a sweep of stop-loss (3–5%), take-profit (6–12%), and pullback-SMA (10/20/50) variants shows **every configuration profitable** over the full history (profit factors 1.29–1.56, max drawdowns 13–24%) — the edge belongs to the strategy family, not one lucky parameter combo.
 
+**Strategy comparison (same data, same engine, $2k cash-only):**
+
+| Strategy | Return | Max DD | Trades | Win rate | PF |
+|---|---|---|---|---|---|
+| trend-pullback (baseline) | +85.9% | 17.2% | 309 | 47.6% | 1.31 |
+| momentum breakout | +81.2% | 14.8% | 290 | 52.1% | 1.39 |
+| RSI mean-reversion | +14.5% | 4.1% | 40 | 65.0% | 1.98 |
+
+Momentum is the strongest on risk metrics (lower DD, higher win rate and PF); RSI barely trades in this universe — RSI(14) < 30 while above SMA200 is a rare event, so its high PF rests on a small sample.
+
 ```bash
-python3 backtest.py                          # defaults: SPY QQQ AAPL MSFT NVDA AMZN GOOGL since 2016
-python3 backtest.py --sl 0.05 --tp 0.06     # vary stop/TP
-python3 backtest.py --sma-pullback 10       # vary the pullback line
-python3 robustness.py                        # full parameter sweep in one run
+python3 backtest.py                          # trend baseline since 2016
+python3 backtest.py --strategy momentum      # any registered strategy (strategies.py)
+python3 backtest.py --sl 0.05 --tp 0.06     # override stop/TP for the run
+python3 robustness.py                        # parameter sweep of the trend baseline
+python3 compare.py                           # all strategies side-by-side, one table
 ```
 
 Data: Alpaca Market Data API v2, `feed=sip` (full market), split-adjusted daily bars. Free accounts may query SIP history as long as the end date is ≥15 minutes in the past.
 
 ## Paper trading companion
 
-`paper_trader.py` tracks a **virtual $10,000 account** (`paper_state.json`, gitignored) with the exact backtest rules (~$2,500 positions at 1% risk), so you can practice the system for real before going live. By default every open/close is **mirrored as a market order in your Alpaca paper account**, and the actual fill price becomes the journal's source of truth:
+`paper_trader.py` runs **any registered strategy as its own virtual $10,000 portfolio** — each gets a separate state file (`paper_state_<strategy>.json`, gitignored), journal, and loss limit, so multiple strategies can be validated side-by-side without interfering. Position sizing follows the 1% risk rule from the backtest (~$2,500 for the trend strategy):
 
 ```bash
-python3 paper_trader.py scan                 # signals + status; AUTO-EXECUTES entries & stop/TP exits
-python3 paper_trader.py scan --no-auto       # report-only, no execution
-python3 paper_trader.py open AAPL            # record an entry (mirrored to Alpaca paper)
-python3 paper_trader.py close AAPL --reason stop   # record an exit (mirrored)
-python3 paper_trader.py status               # equity, journal stats, daily loss-limit check
+python3 paper_trader.py scan                          # trend portfolio: signals + status; AUTO-EXECUTES entries & exits
+python3 paper_trader.py scan --no-auto                # report-only, no execution
+python3 paper_trader.py scan --strategy momentum      # any registered strategy (strategies.py)
+python3 paper_trader.py open AAPL                     # record an entry for the selected portfolio
+python3 paper_trader.py close AAPL --reason stop      # record an exit
+python3 paper_trader.py status --strategy rsi         # equity, journal stats, loss-limit check
 ```
 
-- **`scan` is the daily driver:** it reports entry signals and position status, then automatically executes any entries (respecting the 3-position cap) and closes any positions that have hit their stop or take-profit. Run it each morning after the open — or just ask your agent to "scan".
-- Mirroring requires an open regular session: if a market order would queue instead of filling immediately, it is auto-cancelled and the trade is not recorded. Retry at the open — which is when this strategy enters anyway.
-- `--no-mirror` keeps a trade virtual-only (priced at latest quote ± 5 bps).
-- **Daily loss limit: $300 (3% of starting equity).** When today's realized + unrealized P&L hits it, the tool tells you to stand down until tomorrow. That rule is non-negotiable — it's what keeps a bad day from becoming a bad month.
+- **`scan` is the daily driver:** it reports entry signals and position status, then automatically executes entries (respecting the 3-position cap) and closes positions that hit their stop, take-profit, strategy signal exit, or time stop. Run it each morning after the open — or just ask your agent to "scan".
+- **Alpaca mirroring is opt-in** (`--mirror`): by default all portfolios are virtual-only (priced at latest quote ± 5 bps), so multiple strategies never mix in one broker account. When enabled, orders must fill immediately during the open session — otherwise they're auto-cancelled and nothing is recorded — and the actual fill price becomes the journal's source of truth.
+- **Daily loss limit: $300 (3% of starting equity) per portfolio.** When today's realized + unrealized P&L hits it, no new entries are made that day (exits still run). That rule is non-negotiable — it's what keeps a bad day from becoming a bad month.
 
 ## Automated daily scan (macOS)
 
-`alpaca-scan.plist` is a launchd agent that runs `paper_trader.py scan` at **6:35 AM local time, Monday–Friday** — five minutes after the US market open. Local time means DST is handled automatically; if the Mac is asleep at 6:35, launchd runs it on wake.
+`alpaca-scan.plist` is a launchd agent that runs the **trend portfolio with Alpaca mirroring and email** (`scan --strategy trend --mirror --email`) at **6:35 AM local time, Monday–Friday** — five minutes after the US market open. Other strategy portfolios are virtual-only by design; add their own agents if you want them mirrored later. Local time means DST is handled automatically; if the Mac is asleep at 6:35, launchd runs it on wake.
 
 The script's safety guards make unattended execution safe:
 - Entries are idempotent per symbol (re-running scan the same day can't double-open)

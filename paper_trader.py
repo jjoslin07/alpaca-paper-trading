@@ -1,27 +1,32 @@
 #!/usr/bin/env python3
-"""Paper-trading companion for the trend-pullback swing strategy.
+"""Paper-trading companion for registered strategies (see strategies.py).
 
-Tracks a VIRTUAL $10,000 account in trading/paper_state.json using the exact
-rules from backtest.py (1% risk per trade, 4% stop, 8% TP, max 3 positions).
-Use it to practice the system for real before going live.
+Each strategy gets its OWN virtual $10,000 portfolio in a separate state file
+(paper_state_<strategy>.json) with its own journal and loss limit — so multiple
+strategies can be validated side-by-side without interfering. Entry/exit rules
+come from the strategy definition; sizing is 1% equity risk per trade.
 
 Commands:
-    python3 paper_trader.py scan                 # signals + position status; AUTO-EXECUTES
-                                                 # entries and stop/TP exits (use --no-auto
-                                                 # for a report-only scan)
-    python3 paper_trader.py open SYM             # record an entry (mirrored to Alpaca paper)
-    python3 paper_trader.py close SYM            # record an exit, update journal (mirrored)
+    python3 paper_trader.py scan                 # signals + status; AUTO-EXECUTES entries
+                                                 # and stop/TP/signal exits (--no-auto for
+                                                 # report-only)
+    python3 paper_trader.py open SYM             # record an entry
+    python3 paper_trader.py close SYM            # record an exit, update journal
     python3 paper_trader.py status               # account summary + daily loss-limit check
 
-By default every open/close is MIRRORED as a market order in your Alpaca paper
-account (paper-api.alpaca.markets), and the actual fill price becomes the
-journal's source of truth. Mirroring requires an open regular session — if the
-order would queue, it is cancelled and you are told to retry at the open.
-Use --no-mirror to keep a trade virtual-only.
+Options (after the subcommand, e.g. `scan --strategy momentum`):
+    --strategy NAME   which strategy/portfolio (default: trend; see strategies.py)
+    --mirror          also place real orders in your Alpaca paper account. OFF by
+                      default so multiple portfolios never mix in one broker account.
+                      The scheduled morning job runs with --mirror for the trend portfolio.
 
-Daily loss limit: 3% of starting equity ($300). When today's realized +
-unrealized P&L hits it, the tool tells you to stand down until tomorrow.
-No exceptions — that rule is the point.
+Mirroring requires an open regular session — if a market order would queue,
+it is auto-cancelled and nothing is recorded; retry at the open. When
+mirroring, the actual fill price becomes the journal's source of truth.
+
+Daily loss limit: 3% of starting equity ($300) per portfolio. When today's
+realized + unrealized P&L hits it, no new entries are made that day (exits
+still run). No exceptions — that rule is the point.
 """
 
 import argparse
@@ -38,34 +43,37 @@ from email.mime.text import MIMEText
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from backtest import api_get, fetch_bars, load_env, sma  # noqa: E402
+from backtest import api_get, fetch_bars, load_env, prepare_indicators  # noqa: E402
+from strategies import STRATEGIES, get_strategy  # noqa: E402
 
 UNIVERSE = ["SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL"]
-STATE_PATH = os.path.join(HERE, "paper_state.json")
 
 START_EQUITY = 10000.0
 RISK_FRACTION = 0.01
-SL_PCT = 0.04
-TP_PCT = 0.08
 MAX_POSITIONS = 3
 COST_PER_SIDE = 0.0005
-DAILY_LOSS_LIMIT = START_EQUITY * 0.03  # $300
+DAILY_LOSS_LIMIT = START_EQUITY * 0.03  # $300, per portfolio
+
+
+def state_path(strategy_name):
+    return os.path.join(HERE, f"paper_state_{strategy_name}.json")
 
 
 def today():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
-def load_state():
-    if os.path.exists(STATE_PATH):
-        with open(STATE_PATH) as f:
+def load_state(strategy_name):
+    path = state_path(strategy_name)
+    if os.path.exists(path):
+        with open(path) as f:
             return json.load(f)
     return {"starting_equity": START_EQUITY, "cash": START_EQUITY,
             "positions": {}, "trades": [], "daily_realized_pnl": {}}
 
 
-def save_state(state):
-    with open(STATE_PATH, "w") as f:
+def save_state(state, strategy_name):
+    with open(state_path(strategy_name), "w") as f:
         json.dump(state, f, indent=2)
 
 
@@ -166,55 +174,71 @@ def send_email_report(subject, body):
     msg["Subject"] = subject
     msg["From"] = user
     msg["To"] = to_addr
-    with smtplib.SMTP(host, port, timeout=30) as server:
-        server.starttls()
-        server.login(user, password)
-        server.sendmail(user, [to_addr], msg.as_string())
+    try:
+        with smtplib.SMTP(host, port, timeout=30) as server:
+            server.starttls()
+            server.login(user, password)
+            server.sendmail(user, [to_addr], msg.as_string())
+    except smtplib.SMTPException as e:
+        print(f"\n[notify] Email failed: {e}")
+        return False
     print(f"\n[notify] Report emailed to {to_addr}")
     return True
 
 
-def entry_signals():
+def fetch_universe_bars():
+    """Recent daily bars for the whole universe (last completed sessions only)."""
+    data = {}
+    for sym in UNIVERSE:
+        try:
+            data[sym] = fetch_bars(sym, "2025-06-01")
+        except Exception as e:
+            print(f"  {sym}: data error ({e})", file=sys.stderr)
+    return data
+
+
+def check_entry_signals(strat, ind):
     """Signals from the last COMPLETED bar (execute at next session's open)."""
     out = []
     for sym in UNIVERSE:
+        if sym not in ind or len(ind[sym]["closes"]) < 201:
+            continue
+        i = len(ind[sym]["closes"]) - 1
         try:
-            bars = fetch_bars(sym, "2025-06-01")
-        except Exception as e:
-            print(f"  {sym}: data error ({e})", file=sys.stderr)
-            continue
-        closes = [b["c"] for b in bars]
-        if len(closes) < 201:
-            continue
-        s_fast = sma(closes, 20)
-        s_slow = sma(closes, 200)
-        i = len(closes) - 1
-        c, prev_c = closes[i], closes[i - 1]
-        if None in (s_fast[i], s_fast[i - 1], s_slow[i]):
-            continue
-        if c > s_slow[i] and prev_c <= s_fast[i - 1] and c > s_fast[i]:
-            out.append((sym, c))
+            fired = strat.entry_signal(ind[sym], i)
+        except Exception:
+            fired = False
+        if fired:
+            out.append((sym, ind[sym]["closes"][i]))
     return out
 
 
 def cmd_scan(args):
-    state = load_state()
+    state = load_state(args.strategy)
+    strat = get_strategy(args.strategy)
     print("=" * 64)
-    print(f"PAPER TRADER — {today()} (virtual ${state['starting_equity']:,.0f} account)")
+    print(f"PAPER TRADER — {today()} | strategy: {strat.name} "
+          f"(virtual ${state['starting_equity']:,.0f})")
     mode = "AUTO-EXECUTE entries/exits" if not args.no_auto else "report-only (--no-auto)"
-    print(f"Mirror mode ON | scan: {mode}")
+    mirror = "ON (Alpaca paper)" if args.mirror else "off (virtual only)"
+    print(f"scan: {mode} | Alpaca mirror: {mirror}")
     print("=" * 64)
 
+    bars_data = fetch_universe_bars()
+    ind = prepare_indicators(bars_data)
+    last_i = {s: len(d["closes"]) - 1 for s, d in ind.items()}
+
     exit_flags = {}
-    signals = entry_signals()
+    signals = check_entry_signals(strat, ind)
     if signals:
-        print("\nENTRY SIGNALS (from last completed close -> act at next open):")
+        print("\nENTRY SIGNALS (from last completed close):")
         for sym, c in signals:
             blocked = " [BLOCKED: max positions]" if len(state["positions"]) >= MAX_POSITIONS else ""
             print(f"  {sym:<8} last close ${c:,.2f}{blocked}")
     else:
         print("\nNo entry signals from the last completed session.")
 
+    prices = {}
     if state["positions"]:
         print("\nOPEN POSITIONS:")
         for sym, p in sorted(state["positions"].items()):
@@ -223,12 +247,22 @@ def cmd_scan(args):
             except Exception as e:
                 print(f"  {sym}: price error ({e})")
                 continue
+            prices[sym] = px
             upl = (px / p["entry"] - 1) * p["cost_basis"]
             flag, reason = "", None
             if px <= p["stop"]:
                 flag, reason = "  <<< STOP HIT — closing now", "stop"
             elif px >= p["tp"]:
                 flag, reason = "  <<< TAKE PROFIT HIT — closing now", "tp"
+            else:
+                # Strategy signal exit (evaluated on the last completed bar)
+                if sym in ind and strat.exit_check(ind[sym], last_i[sym], p) is not None:
+                    flag, reason = "  <<< SIGNAL EXIT — closing now", "signal"
+                elif sym in bars_data and p.get("opened"):
+                    # Time stop: trading days elapsed since open
+                    elapsed = sum(1 for b in bars_data[sym] if b["t"] > p["opened"])
+                    if elapsed >= strat.max_hold:
+                        flag, reason = f"  <<< TIME STOP ({elapsed}d) — closing now", "time"
             if reason:
                 exit_flags[sym] = reason
             print(f"  {sym:<8} entry ${p['entry']:,.2f} now ${px:,.2f}  "
@@ -238,7 +272,7 @@ def cmd_scan(args):
     changed = False
     if not args.no_auto:
         realized_now = state["daily_realized_pnl"].get(today(), 0.0)
-        unreal_now = sum((latest_price(s) / p["entry"] - 1) * p["cost_basis"]
+        unreal_now = sum((prices.get(s, p["entry"]) / p["entry"] - 1) * p["cost_basis"]
                          for s, p in state["positions"].items()) if state["positions"] else 0.0
         day_total_now = realized_now + unreal_now
         if day_total_now <= -DAILY_LOSS_LIMIT:
@@ -248,22 +282,22 @@ def cmd_scan(args):
                 if len(state["positions"]) >= MAX_POSITIONS:
                     break
                 try:
-                    if execute_entry(state, sym):
+                    if execute_entry(state, args.strategy, strat, sym, mirror=args.mirror):
                         changed = True
                 except RuntimeError as e:
                     print(f"  {sym}: entry not executed — {e}")
         for sym, reason in exit_flags.items():
             try:
-                if execute_close(state, sym, reason=reason):
+                if execute_close(state, args.strategy, sym, reason=reason, mirror=args.mirror):
                     changed = True
             except RuntimeError as e:
                 print(f"  {sym}: exit not executed — {e}")
     if changed:
-        save_state(state)
+        save_state(state, args.strategy)
 
-    # Daily loss limit check
+    # Daily loss limit check (post-execution state)
     realized_today = state["daily_realized_pnl"].get(today(), 0.0)
-    unreal = sum((latest_price(s) / p["entry"] - 1) * p["cost_basis"]
+    unreal = sum((prices.get(s, p["entry"]) / p["entry"] - 1) * p["cost_basis"]
                  for s, p in state["positions"].items()) if state["positions"] else 0.0
     day_total = realized_today + unreal
     print(f"\nToday's P&L: ${day_total:+,.2f} (realized {realized_today:+,.2f}, "
@@ -272,15 +306,15 @@ def cmd_scan(args):
         print("*** DAILY LOSS LIMIT HIT — NO NEW TRADES TODAY. Close out and stop. ***")
 
 
-def execute_entry(state, sym, no_mirror=False):
-    """Open a position per strategy rules. Returns True if opened."""
+def execute_entry(state, strategy_name, strat, sym, mirror=False):
+    """Open a position per the strategy's rules. Returns True if opened."""
     if sym in state["positions"]:
         return False  # idempotent: safe to re-run scan the same day
     eq = equity_of(state)
-    notional = min(eq * RISK_FRACTION / SL_PCT, state["cash"])
+    notional = min(eq * RISK_FRACTION / strat.stop_pct, state["cash"])
     if notional < 50:
         return False
-    if no_mirror:
+    if not mirror:
         px = latest_price(sym) * (1 + COST_PER_SIDE)
         shares = notional / px
         cost = shares * px
@@ -293,17 +327,18 @@ def execute_entry(state, sym, no_mirror=False):
     state["cash"] -= cost
     state["positions"][sym] = {
         "entry": px, "shares": shares, "cost_basis": cost,
-        "stop": px * (1 - SL_PCT), "tp": px * (1 + TP_PCT), "opened": today(),
+        "stop": px * (1 - strat.stop_pct), "tp": px * (1 + strat.tp_pct),
+        "opened": today(), "strategy": strategy_name,
     }
     print(f"OPENED {sym} [{src}]: {shares:.4f} sh @ ${px:,.2f} (${cost:,.2f})")
     print(f"  stop ${state['positions'][sym]['stop']:,.2f} | tp ${state['positions'][sym]['tp']:,.2f}")
     return True
 
 
-def execute_close(state, sym, reason="manual", no_mirror=False):
-    """Close a position per strategy rules. Returns True if closed."""
+def execute_close(state, strategy_name, sym, reason="manual", mirror=False):
+    """Close a position per the strategy's rules. Returns True if closed."""
     p = state["positions"][sym]
-    if no_mirror:
+    if not mirror:
         px = latest_price(sym) * (1 - COST_PER_SIDE)
         proceeds = p["shares"] * px
         src = "virtual"
@@ -327,31 +362,33 @@ def execute_close(state, sym, reason="manual", no_mirror=False):
 
 
 def cmd_open(args):
-    state = load_state()
+    state = load_state(args.strategy)
+    strat = get_strategy(args.strategy)
     sym = args.symbol.upper()
     if len(state["positions"]) >= MAX_POSITIONS:
         sys.exit(f"Blocked: already at max {MAX_POSITIONS} positions.")
     if sym in state["positions"]:
         sys.exit(f"Already holding {sym}.")
-    execute_entry(state, sym, no_mirror=args.no_mirror)
-    save_state(state)
+    execute_entry(state, args.strategy, strat, sym, mirror=args.mirror)
+    save_state(state, args.strategy)
     print(f"  cash left ${state['cash']:,.2f} | equity ${equity_of(state):,.2f}")
 
 
 def cmd_close(args):
-    state = load_state()
+    state = load_state(args.strategy)
     sym = args.symbol.upper()
     if sym not in state["positions"]:
         sys.exit(f"No open position for {sym}.")
-    execute_close(state, sym, reason=args.reason or "manual", no_mirror=args.no_mirror)
-    save_state(state)
+    execute_close(state, args.strategy, sym, reason=args.reason or "manual", mirror=args.mirror)
+    save_state(state, args.strategy)
     day_total = state["daily_realized_pnl"].get(today(), 0.0)
     if day_total <= -DAILY_LOSS_LIMIT:
         print("*** DAILY LOSS LIMIT HIT — NO MORE TRADES TODAY. ***")
 
 
-def cmd_status(_args):
-    state = load_state()
+def cmd_status(args):
+    state = load_state(args.strategy)
+    strat = get_strategy(args.strategy)
     eq = equity_of(state)
     trades = state["trades"]
     wins = [t for t in trades if t["pnl"] > 0]
@@ -360,7 +397,7 @@ def cmd_status(_args):
     pf = gw / gl if gl > 0 else float("inf")
 
     print("=" * 64)
-    print(f"PAPER TRADER STATUS — {today()}")
+    print(f"PAPER TRADER STATUS — {today()} | strategy: {strat.name}")
     print("=" * 64)
     print(f"Equity: ${eq:,.2f} ({(eq / START_EQUITY - 1) * 100:+.1f}% vs start) | "
           f"Cash: ${state['cash']:,.2f}")
@@ -384,21 +421,27 @@ def cmd_status(_args):
 
 def main():
     load_env()
-    ap = argparse.ArgumentParser(description="Paper-trading companion (virtual $10k account)")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--strategy", default="trend", choices=sorted(STRATEGIES),
+                        help="strategy/portfolio to use (default: trend)")
+    common.add_argument("--mirror", action="store_true",
+                        help="also place orders in your Alpaca paper account")
+
+    ap = argparse.ArgumentParser(description="Paper-trading companion (virtual $10k per strategy)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_scan = sub.add_parser("scan", help="signals + status; auto-executes entries/exits")
+    p_scan = sub.add_parser("scan", parents=[common],
+                            help="signals + status; auto-executes entries/exits")
     p_scan.add_argument("--no-auto", action="store_true", help="report only, do not execute")
     p_scan.add_argument("--email", action="store_true",
                         help="also email the report (SMTP via .env)")
-    p_open = sub.add_parser("open", help="record an entry (mirrored to Alpaca paper)")
+    p_open = sub.add_parser("open", parents=[common], help="record an entry")
     p_open.add_argument("symbol")
-    p_open.add_argument("--no-mirror", action="store_true", help="virtual-only, no Alpaca order")
-    p_close = sub.add_parser("close", help="record an exit (mirrored to Alpaca paper)")
+    p_close = sub.add_parser("close", parents=[common], help="record an exit")
     p_close.add_argument("symbol")
-    p_close.add_argument("--reason", choices=["stop", "tp", "time", "manual"], default=None)
-    p_close.add_argument("--no-mirror", action="store_true", help="virtual-only, no Alpaca order")
-    sub.add_parser("status", help="account summary + journal")
+    p_close.add_argument("--reason",
+                         choices=["stop", "tp", "time", "signal", "manual"], default=None)
+    sub.add_parser("status", parents=[common], help="account summary + journal")
 
     args = ap.parse_args()
     buf, real_stdout = None, sys.stdout

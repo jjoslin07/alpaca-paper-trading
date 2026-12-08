@@ -1,8 +1,8 @@
 # Secrets — never commit real keys
 .env
 
-# Local paper-trading state
-paper_state.json
+# Local paper-trading state (one file per strategy portfolio)
+paper_state*.json
 scan_cron.log
 
 # Python
