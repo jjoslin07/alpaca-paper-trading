@@ -3,10 +3,10 @@
 <!--
   Daily paper-trading scan (macOS launchd agent).
 
-  Runs the TREND portfolio with Alpaca mirroring + email at 6:35 AM local
-  time, Monday-Friday — five minutes after the US market open. Other strategy
-  portfolios are virtual-only by design; add their own agents if you want them
-  mirrored later. Local time means DST is handled
+  Runs ALL strategy portfolios (virtual-only, no Alpaca mirroring) with a
+  combined email at 6:35 AM local time, Monday-Friday — five minutes after the
+  US market open. If you later want one portfolio mirrored to Alpaca paper,
+  add --mirror for that specific agent. Local time means DST is handled
   automatically. If the Mac is asleep at 6:35, launchd runs it on wake.
   Non-trading days (holidays) are harmless: any order that would queue is
   auto-cancelled by the script's immediate-fill guard.
@@ -31,8 +31,7 @@
         <string>/Users/twobitjoe/.lmstudio/apps/bionic/projects/d49037d8-47f4-5808-9028-c707de117f8f/workspace/trading/paper_trader.py</string>
         <string>scan</string>
         <string>--strategy</string>
-        <string>trend</string>
-        <string>--mirror</string>
+        <string>all</string>
         <string>--email</string>
     </array>
     <key>WorkingDirectory</key>

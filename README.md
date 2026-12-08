@@ -101,7 +101,7 @@ python3 paper_trader.py status --strategy rsi         # equity, journal stats, l
 
 ## Automated daily scan (macOS)
 
-`alpaca-scan.plist` is a launchd agent that runs the **trend portfolio with Alpaca mirroring and email** (`scan --strategy trend --mirror --email`) at **6:35 AM local time, Monday–Friday** — five minutes after the US market open. Other strategy portfolios are virtual-only by design; add their own agents if you want them mirrored later. Local time means DST is handled automatically; if the Mac is asleep at 6:35, launchd runs it on wake.
+`alpaca-scan.plist` is a launchd agent that runs **all strategy portfolios** (`scan --strategy all --email`) at **6:35 AM local time, Monday–Friday** — five minutes after the US market open. All portfolios are virtual-only by design (no Alpaca mirroring), so multiple strategies never mix in one broker account; if a strategy later graduates and you want it mirrored, add `--mirror` for that specific agent. Local time means DST is handled automatically; if the Mac is asleep at 6:35, launchd runs it on wake.
 
 The script's safety guards make unattended execution safe:
 - Entries are idempotent per symbol (re-running scan the same day can't double-open)

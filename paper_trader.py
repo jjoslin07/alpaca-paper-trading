@@ -15,10 +15,11 @@ Commands:
     python3 paper_trader.py status               # account summary + daily loss-limit check
 
 Options (after the subcommand, e.g. `scan --strategy momentum`):
-    --strategy NAME   which strategy/portfolio (default: trend; see strategies.py)
+    --strategy NAME   which portfolio to run: a strategy name, or "all" to run
+                      every registered portfolio in sequence (default: trend)
     --mirror          also place real orders in your Alpaca paper account. OFF by
                       default so multiple portfolios never mix in one broker account.
-                      The scheduled morning job runs with --mirror for the trend portfolio.
+                      (The scheduled morning job runs all portfolios virtual-only.)
 
 Mirroring requires an open regular session — if a market order would queue,
 it is auto-cancelled and nothing is recorded; retry at the open. When
@@ -214,6 +215,22 @@ def check_entry_signals(strat, ind):
 
 
 def cmd_scan(args):
+    if args.strategy == "all":
+        for name in sorted(STRATEGIES):
+            print("\n" + "#" * 64)
+            print(f"# PORTFOLIO: {name}")
+            print("#" * 64)
+            sub_args = argparse.Namespace(strategy=name, no_auto=args.no_auto,
+                                          mirror=args.mirror)
+            try:
+                _cmd_scan_one(sub_args)
+            except RuntimeError as e:
+                print(f"[{name}] scan failed: {e}")
+        return
+    _cmd_scan_one(args)
+
+
+def _cmd_scan_one(args):
     state = load_state(args.strategy)
     strat = get_strategy(args.strategy)
     print("=" * 64)
@@ -422,8 +439,9 @@ def cmd_status(args):
 def main():
     load_env()
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--strategy", default="trend", choices=sorted(STRATEGIES),
-                        help="strategy/portfolio to use (default: trend)")
+    common.add_argument("--strategy", default="trend",
+                        choices=sorted(STRATEGIES) + ["all"],
+                        help="portfolio to use, or 'all' for every strategy (default: trend)")
     common.add_argument("--mirror", action="store_true",
                         help="also place orders in your Alpaca paper account")
 
