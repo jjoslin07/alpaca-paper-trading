@@ -28,6 +28,7 @@
         <string>/opt/homebrew/bin/python3</string>
         <string>/Users/twobitjoe/.lmstudio/apps/bionic/projects/d49037d8-47f4-5808-9028-c707de117f8f/workspace/trading/paper_trader.py</string>
         <string>scan</string>
+        <string>--email</string>
     </array>
     <key>WorkingDirectory</key>
     <string>/Users/twobitjoe/.lmstudio/apps/bionic/projects/d49037d8-47f4-5808-9028-c707de117f8f/workspace/trading</string>

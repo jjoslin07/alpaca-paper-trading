@@ -25,12 +25,15 @@ No exceptions — that rule is the point.
 """
 
 import argparse
+import io
 import json
 import os
+import smtplib
 import sys
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from email.mime.text import MIMEText
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -131,6 +134,44 @@ def alpaca_position_qty(sym):
     if not positions:
         return 0.0
     return float(positions[0]["qty"])
+
+
+class _Tee:
+    """Write to multiple streams (console + capture buffer)."""
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, s):
+        for st in self.streams:
+            st.write(s)
+
+    def flush(self):
+        for st in self.streams:
+            st.flush()
+
+
+def send_email_report(subject, body):
+    """Email the scan report via SMTP if configured in .env; warn otherwise."""
+    host = os.environ.get("SMTP_HOST")
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    user = os.environ.get("SMTP_USER")
+    password = os.environ.get("SMTP_PASS")
+    to_addr = os.environ.get("SCAN_EMAIL_TO") or user
+    if not (host and user and password):
+        print("\n[notify] SMTP not configured — skipping email. Add SMTP_HOST/SMTP_PORT/"
+              "SMTP_USER/SMTP_PASS (+ optional SCAN_EMAIL_TO) to .env")
+        return False
+    msg = MIMEText(body, "plain", "utf-8")
+    msg["Subject"] = subject
+    msg["From"] = user
+    msg["To"] = to_addr
+    with smtplib.SMTP(host, port, timeout=30) as server:
+        server.starttls()
+        server.login(user, password)
+        server.sendmail(user, [to_addr], msg.as_string())
+    print(f"\n[notify] Report emailed to {to_addr}")
+    return True
 
 
 def entry_signals():
@@ -348,6 +389,8 @@ def main():
 
     p_scan = sub.add_parser("scan", help="signals + status; auto-executes entries/exits")
     p_scan.add_argument("--no-auto", action="store_true", help="report only, do not execute")
+    p_scan.add_argument("--email", action="store_true",
+                        help="also email the report (SMTP via .env)")
     p_open = sub.add_parser("open", help="record an entry (mirrored to Alpaca paper)")
     p_open.add_argument("symbol")
     p_open.add_argument("--no-mirror", action="store_true", help="virtual-only, no Alpaca order")
@@ -358,10 +401,19 @@ def main():
     sub.add_parser("status", help="account summary + journal")
 
     args = ap.parse_args()
+    buf, real_stdout = None, sys.stdout
+    if args.cmd == "scan" and getattr(args, "email", False):
+        buf = io.StringIO()
+        sys.stdout = _Tee(real_stdout, buf)
     try:
         {"scan": cmd_scan, "open": cmd_open, "close": cmd_close, "status": cmd_status}[args.cmd](args)
     except RuntimeError as e:
+        if buf is not None:
+            sys.stdout = real_stdout
         sys.exit(f"Error: {e}")
+    if buf is not None:
+        sys.stdout = real_stdout
+        send_email_report(f"Alpaca Paper Scan — {today()}", buf.getvalue())
 
 
 if __name__ == "__main__":

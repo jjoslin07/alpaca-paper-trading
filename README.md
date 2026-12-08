@@ -107,6 +107,25 @@ rm ~/Library/LaunchAgents/com.twobitjoe.alpaca-scan.plist
 
 Output is appended to `scan_cron.log` (gitignored).
 
+### Daily email report
+
+The scheduled job runs with `--email`: after each scan, the full report is emailed to you from your own address. Configure it in `.env` using an **app password** (not your real password):
+
+```ini
+SMTP_HOST=smtp.gmail.com        # or smtp.mail.me.com (iCloud), smtp-mail.outlook.com (Outlook)
+SMTP_PORT=587
+SMTP_USER=you@example.com
+SMTP_PASS=your-16-char-app-password
+SCAN_EMAIL_TO=you@example.com   # optional — defaults to SMTP_USER
+```
+
+Getting an app password:
+- **Gmail:** Google Account → Security → 2-Step Verification → App passwords
+- **iCloud:** icloud.com → Apple ID → Sign-In and Security → App Passwords
+- **Outlook/Hotmail:** microsoftaccount.live.com → Security → Advanced security options → App passwords
+
+If SMTP isn't configured the scan still runs normally — it just prints a `[notify]` note instead of emailing.
+
 ## API notes
 
 | Purpose | Base URL |
