@@ -3,6 +3,7 @@
 
 # Local paper-trading state
 paper_state.json
+scan_cron.log
 
 # Python
 __pycache__/

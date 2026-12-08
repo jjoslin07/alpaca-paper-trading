@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Daily paper-trading scan (macOS launchd agent).
+
+  Runs `paper_trader.py scan` at 6:35 AM local time, Monday-Friday — five
+  minutes after the US market open. Local time means DST is handled
+  automatically. If the Mac is asleep at 6:35, launchd runs it on wake.
+  Non-trading days (holidays) are harmless: any order that would queue is
+  auto-cancelled by the script's immediate-fill guard.
+
+  Install:
+    cp alpaca-scan.plist ~/Library/LaunchAgents/com.twobitjoe.alpaca-scan.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.twobitjoe.alpaca-scan.plist
+
+  Uninstall:
+    launchctl bootout gui/$(id -u)/com.twobitjoe.alpaca-scan
+    rm ~/Library/LaunchAgents/com.twobitjoe.alpaca-scan.plist
+
+  Output is appended to trading/scan_cron.log.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.twobitjoe.alpaca-scan</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/homebrew/bin/python3</string>
+        <string>/Users/twobitjoe/.lmstudio/apps/bionic/projects/d49037d8-47f4-5808-9028-c707de117f8f/workspace/trading/paper_trader.py</string>
+        <string>scan</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/twobitjoe/.lmstudio/apps/bionic/projects/d49037d8-47f4-5808-9028-c707de117f8f/workspace/trading</string>
+    <key>StandardOutPath</key>
+    <string>/Users/twobitjoe/.lmstudio/apps/bionic/projects/d49037d8-47f4-5808-9028-c707de117f8f/workspace/trading/scan_cron.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/twobitjoe/.lmstudio/apps/bionic/projects/d49037d8-47f4-5808-9028-c707de117f8f/workspace/trading/scan_cron.log</string>
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict><key>Hour</key><integer>6</integer><key>Minute</key><integer>35</integer><key>Weekday</key><integer>1</integer></dict>
+        <dict><key>Hour</key><integer>6</integer><key>Minute</key><integer>35</integer><key>Weekday</key><integer>2</integer></dict>
+        <dict><key>Hour</key><integer>6</integer><key>Minute</key><integer>35</integer><key>Weekday</key><integer>3</integer></dict>
+        <dict><key>Hour</key><integer>6</integer><key>Minute</key><integer>35</integer><key>Weekday</key><integer>4</integer></dict>
+        <dict><key>Hour</key><integer>6</integer><key>Minute</key><integer>35</integer><key>Weekday</key><integer>5</integer></dict>
+    </array>
+</dict>
+</plist>

@@ -86,6 +86,27 @@ python3 paper_trader.py status               # equity, journal stats, daily loss
 - `--no-mirror` keeps a trade virtual-only (priced at latest quote ± 5 bps).
 - **Daily loss limit: $300 (3% of starting equity).** When today's realized + unrealized P&L hits it, the tool tells you to stand down until tomorrow. That rule is non-negotiable — it's what keeps a bad day from becoming a bad month.
 
+## Automated daily scan (macOS)
+
+`alpaca-scan.plist` is a launchd agent that runs `paper_trader.py scan` at **6:35 AM local time, Monday–Friday** — five minutes after the US market open. Local time means DST is handled automatically; if the Mac is asleep at 6:35, launchd runs it on wake.
+
+The script's safety guards make unattended execution safe:
+- Entries are idempotent per symbol (re-running scan the same day can't double-open)
+- Orders that can't fill immediately (market closed, holidays) are auto-cancelled and nothing is recorded
+- The daily loss limit blocks new entries once hit — exits still run
+
+```bash
+# install
+cp alpaca-scan.plist ~/Library/LaunchAgents/com.twobitjoe.alpaca-scan.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.twobitjoe.alpaca-scan.plist
+
+# uninstall
+launchctl bootout gui/$(id -u)/com.twobitjoe.alpaca-scan
+rm ~/Library/LaunchAgents/com.twobitjoe.alpaca-scan.plist
+```
+
+Output is appended to `scan_cron.log` (gitignored).
+
 ## API notes
 
 | Purpose | Base URL |

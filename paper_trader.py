@@ -196,14 +196,21 @@ def cmd_scan(args):
     # Auto-execute entries and exits (unless --no-auto)
     changed = False
     if not args.no_auto:
-        for sym, _ in signals:
-            if len(state["positions"]) >= MAX_POSITIONS:
-                break
-            try:
-                if execute_entry(state, sym):
-                    changed = True
-            except RuntimeError as e:
-                print(f"  {sym}: entry not executed — {e}")
+        realized_now = state["daily_realized_pnl"].get(today(), 0.0)
+        unreal_now = sum((latest_price(s) / p["entry"] - 1) * p["cost_basis"]
+                         for s, p in state["positions"].items()) if state["positions"] else 0.0
+        day_total_now = realized_now + unreal_now
+        if day_total_now <= -DAILY_LOSS_LIMIT:
+            print(f"\n*** DAILY LOSS LIMIT HIT (${day_total_now:+,.2f}) — no new entries today; exits only. ***")
+        else:
+            for sym, _ in signals:
+                if len(state["positions"]) >= MAX_POSITIONS:
+                    break
+                try:
+                    if execute_entry(state, sym):
+                        changed = True
+                except RuntimeError as e:
+                    print(f"  {sym}: entry not executed — {e}")
         for sym, reason in exit_flags.items():
             try:
                 if execute_close(state, sym, reason=reason):
@@ -226,6 +233,8 @@ def cmd_scan(args):
 
 def execute_entry(state, sym, no_mirror=False):
     """Open a position per strategy rules. Returns True if opened."""
+    if sym in state["positions"]:
+        return False  # idempotent: safe to re-run scan the same day
     eq = equity_of(state)
     notional = min(eq * RISK_FRACTION / SL_PCT, state["cash"])
     if notional < 50:
