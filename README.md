@@ -1,6 +1,19 @@
 # Alpaca Paper Trading Toolkit
 
-Tools for paper trading stocks, options, and crypto via the [Alpaca](https://alpaca.markets) API.
+A zero-dependency toolkit for **learning swing trading with real market data** — portfolio monitoring, strategy backtesting, and rule-enforced paper trading via the [Alpaca](https://alpaca.markets) API. Built around a simple trend-pullback system sized for small accounts ($2k), cash-only, no margin.
+
+> ⚠️ **Educational project, not financial advice.** Past performance (including backtests) does not guarantee future results. Paper trading is a simulation and does not model slippage gaps, market impact, or dividends. You are responsible for any trades you place.
+
+## What's inside
+
+| Tool | Purpose |
+|---|---|
+| `portfolio.py` | Live portfolio report: account, positions (stocks/options/crypto), open orders, watchlist quotes |
+| `backtest.py` | Event-driven backtester for the trend-pullback strategy on 11 years of full-market data |
+| `robustness.py` | Parameter sweep to check results aren't an artifact of specific settings |
+| `paper_trader.py` | Virtual $2k paper-trading account with live signals, journal, and a hard daily loss limit |
+
+Everything runs on the Python 3 standard library — no pip installs.
 
 ## Setup
 
@@ -23,35 +36,42 @@ python3 portfolio.py --watch AAPL,BTC/USD     # + live quotes (stocks and crypto
 python3 portfolio.py --json                   # machine-readable output
 ```
 
-- No dependencies — Python 3 standard library only.
 - Positions are grouped by asset class: stocks, options (parsed into readable form, e.g. `AAPL 2026-12-18 Call $350`), and crypto.
 - Watchlist accepts equity symbols (`AAPL`, `SPY`) and crypto pairs (`BTC/USD`).
 
-## Backtesting
+## The strategy & backtest results
 
-`backtest.py` simulates a trend-pullback swing strategy on a $2,000 cash-only account:
+**Rules (as simulated):**
 
-- **Entry:** close > SMA(200) and close crosses above SMA(20) from below → filled at next open (no lookahead)
-- **Exits:** 4% stop loss, +8% take profit (stop checked first in a bar), 30-bar time stop
-- **Sizing:** 1% equity risk per trade (~$500 positions), max 3 concurrent, fractional shares, 5 bps/side costs
+- **Entry:** close > SMA(200) *and* close crosses above SMA(20) from below → filled at the next bar's open (no lookahead bias)
+- **Exits:** 4% stop loss, +8% take profit (stop assumed first if both touched in a bar), 30-bar time stop
+- **Sizing:** 1% of equity risked per trade (~$500 positions on $2k), max 3 concurrent, fractional shares allowed, cash-only, 5 bps/side costs
+
+**Results (Jan 2016 → Dec 2026, SPY/QQQ/AAPL/MSFT/NVDA/AMZN/GOOGL):**
+
+| Metric | Value |
+|---|---|
+| Return on $2,000 | +85.9% (~5.8%/yr) |
+| Max drawdown | 17.2% (vs ~34% for SPY buy & hold over the same period) |
+| Trades / win rate | 309 / 47.6% |
+| Profit factor | 1.31 |
+
+Honest caveats: this window was a historic tech bull market, so it badly lagged SPY buy & hold (+259.7%) on raw return — the trade-off is roughly half the drawdown and no need to sit through bear markets. Stop fills are assumed at exact prices (real gaps would be worse), and dividends aren't modeled for either side.
+
+**Robustness:** a sweep of stop-loss (3–5%), take-profit (6–12%), and pullback-SMA (10/20/50) variants shows **every configuration profitable** over the full history (profit factors 1.29–1.56, max drawdowns 13–24%) — the edge belongs to the strategy family, not one lucky parameter combo.
 
 ```bash
 python3 backtest.py                          # defaults: SPY QQQ AAPL MSFT NVDA AMZN GOOGL since 2016
 python3 backtest.py --sl 0.05 --tp 0.06     # vary stop/TP
 python3 backtest.py --sma-pullback 10       # vary the pullback line
-```
-
-`robustness.py` sweeps a grid of SL/TP/SMA variants in one run (data fetched once) to check that results aren't an artifact of specific parameters:
-
-```bash
-python3 robustness.py
+python3 robustness.py                        # full parameter sweep in one run
 ```
 
 Data: Alpaca Market Data API v2, `feed=sip` (full market), split-adjusted daily bars. Free accounts may query SIP history as long as the end date is ≥15 minutes in the past.
 
 ## Paper trading companion
 
-`paper_trader.py` tracks a **virtual $2,000 account** (`trading/paper_state.json`) with the exact backtest rules, so you can practice the system for real before going live:
+`paper_trader.py` tracks a **virtual $2,000 account** (`paper_state.json`, gitignored) with the exact backtest rules, so you can practice the system for real before going live:
 
 ```bash
 python3 paper_trader.py scan                 # entry signals + position status vs live prices
