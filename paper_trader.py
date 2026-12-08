@@ -7,9 +7,15 @@ rules from backtest.py (1% risk per trade, 4% stop, 8% TP, max 3 positions,
 
 Commands:
     python3 paper_trader.py scan                 # entry signals + position status vs live prices
-    python3 paper_trader.py open SYM [--price P] # record an entry (default: latest trade price)
-    python3 paper_trader.py close SYM --price P  # record an exit, update journal
+    python3 paper_trader.py open SYM             # record an entry (mirrored to Alpaca paper)
+    python3 paper_trader.py close SYM            # record an exit, update journal (mirrored)
     python3 paper_trader.py status               # account summary + daily loss-limit check
+
+By default every open/close is MIRRORED as a market order in your Alpaca paper
+account (paper-api.alpaca.markets), and the actual fill price becomes the
+journal's source of truth. Mirroring requires an open regular session — if the
+order would queue, it is cancelled and you are told to retry at the open.
+Use --no-mirror to keep a trade virtual-only.
 
 Daily loss limit: 3% of starting equity ($60). When today's realized + unrealized
 P&L hits it, the tool tells you to stand down until tomorrow. No exceptions —
@@ -20,6 +26,8 @@ import argparse
 import json
 import os
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -74,6 +82,55 @@ def latest_price(sym):
     return bars[-1]["c"]
 
 
+def alpaca_request(method, path, payload=None):
+    base = os.environ.get("APCA_API_BASE_URL", "https://paper-api.alpaca.markets").rstrip("/")
+    data = json.dumps(payload).encode() if payload is not None else None
+    headers = {
+        "APCA-API-KEY-ID": os.environ["APCA_API_KEY_ID"],
+        "APCA-API-SECRET-KEY": os.environ["APCA_API_SECRET_KEY"],
+    }
+    if data:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"{base}{path}", data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = resp.read().decode()
+            return json.loads(body) if body else None
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Alpaca API {e.code}: {e.read().decode()}") from e
+
+
+def mirror_buy(sym, notional):
+    """Market buy of $notional; must fill immediately (open session). Returns (price, qty)."""
+    order = alpaca_request("POST", "/v2/orders", {
+        "symbol": sym, "side": "buy", "type": "market",
+        "time_in_force": "day", "notional": f"{notional:.2f}",
+    })
+    if order.get("status") != "filled" or not order.get("filled_avg_price"):
+        alpaca_request("DELETE", f"/v2/orders/{order['id']}")
+        raise RuntimeError(f"Order {order['id']} did not fill immediately (market closed?) — canceled.")
+    return float(order["filled_avg_price"]), float(order["filled_qty"])
+
+
+def mirror_sell(sym, qty):
+    """Market sell of qty shares; must fill immediately. Returns fill price."""
+    order = alpaca_request("POST", "/v2/orders", {
+        "symbol": sym, "side": "sell", "type": "market",
+        "time_in_force": "day", "qty": f"{qty:.6f}",
+    })
+    if order.get("status") != "filled" or not order.get("filled_avg_price"):
+        alpaca_request("DELETE", f"/v2/orders/{order['id']}")
+        raise RuntimeError(f"Order {order['id']} did not fill immediately (market closed?) — canceled.")
+    return float(order["filled_avg_price"])
+
+
+def alpaca_position_qty(sym):
+    positions = alpaca_request("GET", f"/v2/positions?symbol={sym}")
+    if not positions:
+        return 0.0
+    return float(positions[0]["qty"])
+
+
 def entry_signals():
     """Signals from the last COMPLETED bar (execute at next session's open)."""
     out = []
@@ -101,6 +158,7 @@ def cmd_scan(_args):
     state = load_state()
     print("=" * 64)
     print(f"PAPER TRADER — {today()} (virtual ${state['starting_equity']:,.0f} account)")
+    print("Mirror mode ON: opens/closes are also placed in your Alpaca paper account.")
     print("=" * 64)
 
     signals = entry_signals()
@@ -147,21 +205,29 @@ def cmd_open(args):
         sys.exit(f"Blocked: already at max {MAX_POSITIONS} positions.")
     if sym in state["positions"]:
         sys.exit(f"Already holding {sym}.")
-    px = args.price or latest_price(sym)
     eq = equity_of(state)
     notional = min(eq * RISK_FRACTION / SL_PCT, state["cash"])
-    entry_px = px * (1 + COST_PER_SIDE)
-    shares = notional / entry_px
-    cost = shares * entry_px
-    if cost < 50:
+    if notional < 50:
         sys.exit("Position too small (<$50).")
+
+    if args.no_mirror:
+        px = latest_price(sym) * (1 + COST_PER_SIDE)
+        shares = notional / px
+        cost = shares * px
+        src = "virtual"
+    else:
+        print(f"Placing mirror market buy of ~${notional:,.2f} {sym} in Alpaca paper ...")
+        px, shares = mirror_buy(sym, notional)
+        cost = shares * px
+        src = "Alpaca fill"
+
     state["cash"] -= cost
     state["positions"][sym] = {
         "entry": px, "shares": shares, "cost_basis": cost,
         "stop": px * (1 - SL_PCT), "tp": px * (1 + TP_PCT), "opened": today(),
     }
     save_state(state)
-    print(f"OPENED {sym}: {shares:.4f} sh @ ${px:,.2f} (${cost:,.2f})")
+    print(f"OPENED {sym} [{src}]: {shares:.4f} sh @ ${px:,.2f} (${cost:,.2f})")
     print(f"  stop ${state['positions'][sym]['stop']:,.2f} | tp ${state['positions'][sym]['tp']:,.2f}")
     print(f"  cash left ${state['cash']:,.2f} | equity ${equity_of(state):,.2f}")
 
@@ -172,8 +238,20 @@ def cmd_close(args):
     if sym not in state["positions"]:
         sys.exit(f"No open position for {sym}.")
     p = state["positions"][sym]
-    px = args.price or latest_price(sym)
-    proceeds = p["shares"] * px * (1 - COST_PER_SIDE)
+
+    if args.no_mirror:
+        px = latest_price(sym) * (1 - COST_PER_SIDE)
+        proceeds = p["shares"] * px
+        src = "virtual"
+    else:
+        qty = alpaca_position_qty(sym)
+        if qty <= 0:
+            sys.exit(f"No {sym} position in Alpaca paper to mirror-close. Use --no-mirror or fix the mismatch.")
+        print(f"Placing mirror market sell of {qty:.4f} {sym} in Alpaca paper ...")
+        px = mirror_sell(sym, qty)
+        proceeds = qty * px
+        src = "Alpaca fill"
+
     pnl = proceeds - p["cost_basis"]
     state["cash"] += proceeds
     del state["positions"][sym]
@@ -182,7 +260,7 @@ def cmd_close(args):
     d = today()
     state["daily_realized_pnl"][d] = state["daily_realized_pnl"].get(d, 0.0) + pnl
     save_state(state)
-    print(f"CLOSED {sym} @ ${px:,.2f}: P&L ${pnl:+,.2f}")
+    print(f"CLOSED {sym} [{src}] @ ${px:,.2f}: P&L ${pnl:+,.2f}")
     day_total = state["daily_realized_pnl"][d]
     if day_total <= -DAILY_LOSS_LIMIT:
         print("*** DAILY LOSS LIMIT HIT — NO MORE TRADES TODAY. ***")
@@ -226,17 +304,20 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("scan", help="entry signals + position status")
-    p_open = sub.add_parser("open", help="record an entry")
+    p_open = sub.add_parser("open", help="record an entry (mirrored to Alpaca paper)")
     p_open.add_argument("symbol")
-    p_open.add_argument("--price", type=float, default=None)
-    p_close = sub.add_parser("close", help="record an exit")
+    p_open.add_argument("--no-mirror", action="store_true", help="virtual-only, no Alpaca order")
+    p_close = sub.add_parser("close", help="record an exit (mirrored to Alpaca paper)")
     p_close.add_argument("symbol")
-    p_close.add_argument("--price", type=float, required=True)
     p_close.add_argument("--reason", choices=["stop", "tp", "time", "manual"], default=None)
+    p_close.add_argument("--no-mirror", action="store_true", help="virtual-only, no Alpaca order")
     sub.add_parser("status", help="account summary + journal")
 
     args = ap.parse_args()
-    {"scan": cmd_scan, "open": cmd_open, "close": cmd_close, "status": cmd_status}[args.cmd](args)
+    try:
+        {"scan": cmd_scan, "open": cmd_open, "close": cmd_close, "status": cmd_status}[args.cmd](args)
+    except RuntimeError as e:
+        sys.exit(f"Error: {e}")
 
 
 if __name__ == "__main__":

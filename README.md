@@ -71,15 +71,17 @@ Data: Alpaca Market Data API v2, `feed=sip` (full market), split-adjusted daily 
 
 ## Paper trading companion
 
-`paper_trader.py` tracks a **virtual $2,000 account** (`paper_state.json`, gitignored) with the exact backtest rules, so you can practice the system for real before going live:
+`paper_trader.py` tracks a **virtual $2,000 account** (`paper_state.json`, gitignored) with the exact backtest rules, so you can practice the system for real before going live. By default every open/close is **mirrored as a market order in your Alpaca paper account**, and the actual fill price becomes the journal's source of truth:
 
 ```bash
 python3 paper_trader.py scan                 # entry signals + position status vs live prices
-python3 paper_trader.py open AAPL            # record an entry at latest price (or --price P)
-python3 paper_trader.py close AAPL --price 350.10 --reason stop
+python3 paper_trader.py open AAPL            # record an entry (mirrored to Alpaca paper)
+python3 paper_trader.py close AAPL --reason stop   # record an exit (mirrored)
 python3 paper_trader.py status               # equity, journal stats, daily loss-limit check
 ```
 
+- Mirroring requires an open regular session: if a market order would queue instead of filling immediately, it is auto-cancelled and the trade is not recorded. Retry at the open — which is when this strategy enters anyway.
+- `--no-mirror` keeps a trade virtual-only (priced at latest quote ± 5 bps).
 - `scan` flags positions that have hit their stop or take-profit against live prices.
 - **Daily loss limit: $60 (3% of starting equity).** When today's realized + unrealized P&L hits it, the tool tells you to stand down until tomorrow. That rule is non-negotiable — it's what keeps a bad day from becoming a bad month.
 
