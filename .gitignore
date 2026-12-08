@@ -1,6 +1,9 @@
 # Secrets — never commit real keys
 .env
 
+# Local paper-trading state
+paper_state.json
+
 # Python
 __pycache__/
 *.pyc
