@@ -71,19 +71,20 @@ Data: Alpaca Market Data API v2, `feed=sip` (full market), split-adjusted daily 
 
 ## Paper trading companion
 
-`paper_trader.py` tracks a **virtual $2,000 account** (`paper_state.json`, gitignored) with the exact backtest rules, so you can practice the system for real before going live. By default every open/close is **mirrored as a market order in your Alpaca paper account**, and the actual fill price becomes the journal's source of truth:
+`paper_trader.py` tracks a **virtual $10,000 account** (`paper_state.json`, gitignored) with the exact backtest rules (~$2,500 positions at 1% risk), so you can practice the system for real before going live. By default every open/close is **mirrored as a market order in your Alpaca paper account**, and the actual fill price becomes the journal's source of truth:
 
 ```bash
-python3 paper_trader.py scan                 # entry signals + position status vs live prices
+python3 paper_trader.py scan                 # signals + status; AUTO-EXECUTES entries & stop/TP exits
+python3 paper_trader.py scan --no-auto       # report-only, no execution
 python3 paper_trader.py open AAPL            # record an entry (mirrored to Alpaca paper)
 python3 paper_trader.py close AAPL --reason stop   # record an exit (mirrored)
 python3 paper_trader.py status               # equity, journal stats, daily loss-limit check
 ```
 
+- **`scan` is the daily driver:** it reports entry signals and position status, then automatically executes any entries (respecting the 3-position cap) and closes any positions that have hit their stop or take-profit. Run it each morning after the open — or just ask your agent to "scan".
 - Mirroring requires an open regular session: if a market order would queue instead of filling immediately, it is auto-cancelled and the trade is not recorded. Retry at the open — which is when this strategy enters anyway.
 - `--no-mirror` keeps a trade virtual-only (priced at latest quote ± 5 bps).
-- `scan` flags positions that have hit their stop or take-profit against live prices.
-- **Daily loss limit: $60 (3% of starting equity).** When today's realized + unrealized P&L hits it, the tool tells you to stand down until tomorrow. That rule is non-negotiable — it's what keeps a bad day from becoming a bad month.
+- **Daily loss limit: $300 (3% of starting equity).** When today's realized + unrealized P&L hits it, the tool tells you to stand down until tomorrow. That rule is non-negotiable — it's what keeps a bad day from becoming a bad month.
 
 ## API notes
 

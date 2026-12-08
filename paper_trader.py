@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Paper-trading companion for the trend-pullback swing strategy.
 
-Tracks a VIRTUAL $2,000 account in trading/paper_state.json using the exact
-rules from backtest.py (1% risk per trade, 4% stop, 8% TP, max 3 positions,
-5 bps/side costs). Use it to practice the system for real before going live.
+Tracks a VIRTUAL $10,000 account in trading/paper_state.json using the exact
+rules from backtest.py (1% risk per trade, 4% stop, 8% TP, max 3 positions).
+Use it to practice the system for real before going live.
 
 Commands:
-    python3 paper_trader.py scan                 # entry signals + position status vs live prices
+    python3 paper_trader.py scan                 # signals + position status; AUTO-EXECUTES
+                                                 # entries and stop/TP exits (use --no-auto
+                                                 # for a report-only scan)
     python3 paper_trader.py open SYM             # record an entry (mirrored to Alpaca paper)
     python3 paper_trader.py close SYM            # record an exit, update journal (mirrored)
     python3 paper_trader.py status               # account summary + daily loss-limit check
@@ -17,9 +19,9 @@ journal's source of truth. Mirroring requires an open regular session — if the
 order would queue, it is cancelled and you are told to retry at the open.
 Use --no-mirror to keep a trade virtual-only.
 
-Daily loss limit: 3% of starting equity ($60). When today's realized + unrealized
-P&L hits it, the tool tells you to stand down until tomorrow. No exceptions —
-that rule is the point.
+Daily loss limit: 3% of starting equity ($300). When today's realized +
+unrealized P&L hits it, the tool tells you to stand down until tomorrow.
+No exceptions — that rule is the point.
 """
 
 import argparse
@@ -38,13 +40,13 @@ from backtest import api_get, fetch_bars, load_env, sma  # noqa: E402
 UNIVERSE = ["SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL"]
 STATE_PATH = os.path.join(HERE, "paper_state.json")
 
-START_EQUITY = 2000.0
+START_EQUITY = 10000.0
 RISK_FRACTION = 0.01
 SL_PCT = 0.04
 TP_PCT = 0.08
 MAX_POSITIONS = 3
 COST_PER_SIDE = 0.0005
-DAILY_LOSS_LIMIT = START_EQUITY * 0.03  # $60
+DAILY_LOSS_LIMIT = START_EQUITY * 0.03  # $300
 
 
 def today():
@@ -154,13 +156,15 @@ def entry_signals():
     return out
 
 
-def cmd_scan(_args):
+def cmd_scan(args):
     state = load_state()
     print("=" * 64)
     print(f"PAPER TRADER — {today()} (virtual ${state['starting_equity']:,.0f} account)")
-    print("Mirror mode ON: opens/closes are also placed in your Alpaca paper account.")
+    mode = "AUTO-EXECUTE entries/exits" if not args.no_auto else "report-only (--no-auto)"
+    print(f"Mirror mode ON | scan: {mode}")
     print("=" * 64)
 
+    exit_flags = {}
     signals = entry_signals()
     if signals:
         print("\nENTRY SIGNALS (from last completed close -> act at next open):")
@@ -179,13 +183,35 @@ def cmd_scan(_args):
                 print(f"  {sym}: price error ({e})")
                 continue
             upl = (px / p["entry"] - 1) * p["cost_basis"]
-            flag = ""
+            flag, reason = "", None
             if px <= p["stop"]:
-                flag = "  <<< STOP HIT — close it"
+                flag, reason = "  <<< STOP HIT — closing now", "stop"
             elif px >= p["tp"]:
-                flag = "  <<< TAKE PROFIT HIT — close it"
+                flag, reason = "  <<< TAKE PROFIT HIT — closing now", "tp"
+            if reason:
+                exit_flags[sym] = reason
             print(f"  {sym:<8} entry ${p['entry']:,.2f} now ${px:,.2f}  "
                   f"uP&L ${upl:+,.2f}  stop ${p['stop']:,.2f} / tp ${p['tp']:,.2f}{flag}")
+
+    # Auto-execute entries and exits (unless --no-auto)
+    changed = False
+    if not args.no_auto:
+        for sym, _ in signals:
+            if len(state["positions"]) >= MAX_POSITIONS:
+                break
+            try:
+                if execute_entry(state, sym):
+                    changed = True
+            except RuntimeError as e:
+                print(f"  {sym}: entry not executed — {e}")
+        for sym, reason in exit_flags.items():
+            try:
+                if execute_close(state, sym, reason=reason):
+                    changed = True
+            except RuntimeError as e:
+                print(f"  {sym}: exit not executed — {e}")
+    if changed:
+        save_state(state)
 
     # Daily loss limit check
     realized_today = state["daily_realized_pnl"].get(today(), 0.0)
@@ -198,19 +224,13 @@ def cmd_scan(_args):
         print("*** DAILY LOSS LIMIT HIT — NO NEW TRADES TODAY. Close out and stop. ***")
 
 
-def cmd_open(args):
-    state = load_state()
-    sym = args.symbol.upper()
-    if len(state["positions"]) >= MAX_POSITIONS:
-        sys.exit(f"Blocked: already at max {MAX_POSITIONS} positions.")
-    if sym in state["positions"]:
-        sys.exit(f"Already holding {sym}.")
+def execute_entry(state, sym, no_mirror=False):
+    """Open a position per strategy rules. Returns True if opened."""
     eq = equity_of(state)
     notional = min(eq * RISK_FRACTION / SL_PCT, state["cash"])
     if notional < 50:
-        sys.exit("Position too small (<$50).")
-
-    if args.no_mirror:
+        return False
+    if no_mirror:
         px = latest_price(sym) * (1 + COST_PER_SIDE)
         shares = notional / px
         cost = shares * px
@@ -220,15 +240,51 @@ def cmd_open(args):
         px, shares = mirror_buy(sym, notional)
         cost = shares * px
         src = "Alpaca fill"
-
     state["cash"] -= cost
     state["positions"][sym] = {
         "entry": px, "shares": shares, "cost_basis": cost,
         "stop": px * (1 - SL_PCT), "tp": px * (1 + TP_PCT), "opened": today(),
     }
-    save_state(state)
     print(f"OPENED {sym} [{src}]: {shares:.4f} sh @ ${px:,.2f} (${cost:,.2f})")
     print(f"  stop ${state['positions'][sym]['stop']:,.2f} | tp ${state['positions'][sym]['tp']:,.2f}")
+    return True
+
+
+def execute_close(state, sym, reason="manual", no_mirror=False):
+    """Close a position per strategy rules. Returns True if closed."""
+    p = state["positions"][sym]
+    if no_mirror:
+        px = latest_price(sym) * (1 - COST_PER_SIDE)
+        proceeds = p["shares"] * px
+        src = "virtual"
+    else:
+        qty = alpaca_position_qty(sym)
+        if qty <= 0:
+            raise RuntimeError(f"No {sym} position in Alpaca paper to mirror-close.")
+        print(f"Placing mirror market sell of {qty:.4f} {sym} in Alpaca paper ...")
+        px = mirror_sell(sym, qty)
+        proceeds = qty * px
+        src = "Alpaca fill"
+    pnl = proceeds - p["cost_basis"]
+    state["cash"] += proceeds
+    del state["positions"][sym]
+    state["trades"].append({"symbol": sym, "price": px, "qty": p["shares"],
+                            "date": today(), "reason": reason, "pnl": pnl})
+    d = today()
+    state["daily_realized_pnl"][d] = state["daily_realized_pnl"].get(d, 0.0) + pnl
+    print(f"CLOSED {sym} [{src}] @ ${px:,.2f}: P&L ${pnl:+,.2f}")
+    return True
+
+
+def cmd_open(args):
+    state = load_state()
+    sym = args.symbol.upper()
+    if len(state["positions"]) >= MAX_POSITIONS:
+        sys.exit(f"Blocked: already at max {MAX_POSITIONS} positions.")
+    if sym in state["positions"]:
+        sys.exit(f"Already holding {sym}.")
+    execute_entry(state, sym, no_mirror=args.no_mirror)
+    save_state(state)
     print(f"  cash left ${state['cash']:,.2f} | equity ${equity_of(state):,.2f}")
 
 
@@ -237,31 +293,9 @@ def cmd_close(args):
     sym = args.symbol.upper()
     if sym not in state["positions"]:
         sys.exit(f"No open position for {sym}.")
-    p = state["positions"][sym]
-
-    if args.no_mirror:
-        px = latest_price(sym) * (1 - COST_PER_SIDE)
-        proceeds = p["shares"] * px
-        src = "virtual"
-    else:
-        qty = alpaca_position_qty(sym)
-        if qty <= 0:
-            sys.exit(f"No {sym} position in Alpaca paper to mirror-close. Use --no-mirror or fix the mismatch.")
-        print(f"Placing mirror market sell of {qty:.4f} {sym} in Alpaca paper ...")
-        px = mirror_sell(sym, qty)
-        proceeds = qty * px
-        src = "Alpaca fill"
-
-    pnl = proceeds - p["cost_basis"]
-    state["cash"] += proceeds
-    del state["positions"][sym]
-    state["trades"].append({"symbol": sym, "price": px, "qty": p["shares"],
-                            "date": today(), "reason": args.reason or "manual", "pnl": pnl})
-    d = today()
-    state["daily_realized_pnl"][d] = state["daily_realized_pnl"].get(d, 0.0) + pnl
+    execute_close(state, sym, reason=args.reason or "manual", no_mirror=args.no_mirror)
     save_state(state)
-    print(f"CLOSED {sym} [{src}] @ ${px:,.2f}: P&L ${pnl:+,.2f}")
-    day_total = state["daily_realized_pnl"][d]
+    day_total = state["daily_realized_pnl"].get(today(), 0.0)
     if day_total <= -DAILY_LOSS_LIMIT:
         print("*** DAILY LOSS LIMIT HIT — NO MORE TRADES TODAY. ***")
 
@@ -300,10 +334,11 @@ def cmd_status(_args):
 
 def main():
     load_env()
-    ap = argparse.ArgumentParser(description="Paper-trading companion (virtual $2k account)")
+    ap = argparse.ArgumentParser(description="Paper-trading companion (virtual $10k account)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("scan", help="entry signals + position status")
+    p_scan = sub.add_parser("scan", help="signals + status; auto-executes entries/exits")
+    p_scan.add_argument("--no-auto", action="store_true", help="report only, do not execute")
     p_open = sub.add_parser("open", help="record an entry (mirrored to Alpaca paper)")
     p_open.add_argument("symbol")
     p_open.add_argument("--no-mirror", action="store_true", help="virtual-only, no Alpaca order")
