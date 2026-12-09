@@ -72,15 +72,29 @@ Honest caveats: this window was a historic tech bull market, so it badly lagged 
 
 Momentum is the strongest on risk metrics (lower DD, higher win rate and PF); RSI barely trades in this universe — RSI(14) < 30 while above SMA200 is a rare event, so its high PF rests on a small sample.
 
+**Realistic funding: $10,000 start + $100/month (Jan 2016 → Dec 2026)**
+
+The table above assumes one lump sum. Most people fund accounts gradually, so `compare.py` also simulates a realistic money flow — $10k up front plus $100 added at the start of each month ($23,100 total invested over the window) — and benchmarks it against SPY dollar-cost-averaged with the *same* contributions:
+
+| Strategy | Final $ | Invested | Return | Max DD | Trades | Win rate | PF |
+|---|---|---|---|---|---|---|---|
+| momentum breakout | $34,614 | $23,100 | +49.8% | 13.0% | 290 | 52.1% | 1.35 |
+| trend-pullback | $34,434 | $23,100 | +49.1% | 14.2% | 309 | 47.6% | 1.26 |
+| RSI mean-reversion | $25,376 | $23,100 | +9.9% | 3.2% | 40 | 65.0% | 1.92 |
+| SPY DCA (benchmark) | $62,666 | $23,100 | +171.3% | 33.9% | — | — | — |
+
+Honest read: monthly contributions dilute the strategies' return-on-invested (new money has less time to compound), and over this specific window SPY DCA still wins on raw return — but with more than double the max drawdown (33.9% vs 13–14%). The case for these strategies is risk reduction, not beating a historic bull market; in a bear phase the gap reverses. RSI's small sample caveat applies here too.
+
 ```bash
 python3 backtest.py                          # trend baseline since 2016
 python3 backtest.py --strategy momentum      # any registered strategy (strategies.py)
 python3 backtest.py --sl 0.05 --tp 0.06     # override stop/TP for the run
 python3 robustness.py                        # parameter sweep of the trend baseline
 python3 compare.py                           # all strategies side-by-side, one table
+python3 compare.py --equity 10000 --monthly-deposit 100   # realistic funding + SPY DCA benchmark
 ```
 
-Data: Alpaca Market Data API v2, `feed=sip` (full market), split-adjusted daily bars. Free accounts may query SIP history as long as the end date is ≥15 minutes in the past.
+Data: Alpaca Market Data API v2, `feed=sip` (full market), split-adjusted daily bars. Free accounts cannot query "recent" SIP data — in practice the most recent completed session stays locked for hours after close, so `fetch_bars` walks back day-by-day until it finds an end date the API accepts.
 
 ## Paper trading companion
 

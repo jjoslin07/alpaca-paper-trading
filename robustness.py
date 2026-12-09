@@ -41,11 +41,11 @@ def main():
     rows = []
     # Grid 1: stop-loss x take-profit (default SMAs)
     for sl, tp in itertools.product((0.03, 0.04, 0.05), (0.06, 0.08, 0.12)):
-        eq, dd, trades = simulate(data, args.start, strategy=TrendPullback(), sl=sl, tp=tp)
+        eq, dd, trades, _contrib = simulate(data, args.start, strategy=TrendPullback(), sl=sl, tp=tp)
         rows.append((f"SL {sl:.0%} / TP {tp:.0%}", metrics(eq, dd, trades)))
     # Grid 2: pullback SMA variants (default SL/TP)
     for sp in (10, 50):
-        eq, dd, trades = simulate(data, args.start, strategy=TrendPullback(fast=f"sma{sp}"))
+        eq, dd, trades, _contrib = simulate(data, args.start, strategy=TrendPullback(fast=f"sma{sp}"))
         rows.append((f"SMA-pull {sp} / SL4 TP8", metrics(eq, dd, trades)))
 
     print("=" * 78)

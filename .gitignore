@@ -5,6 +5,9 @@
 paper_state*.json
 scan_cron.log
 
+# Market data cache (rebuilt automatically)
+cache/
+
 # Python
 __pycache__/
 *.pyc

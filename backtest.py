@@ -12,7 +12,9 @@ Account model:
   - Costs: 5 bps per side, no commission
 
 Data: Alpaca Market Data API v2, feed=sip (full market), split-adjusted daily bars.
-Free accounts may query SIP history as long as the end date is >=15 minutes in the past.
+Free accounts cannot query "recent" SIP data — in practice the most recent
+completed session stays locked for hours after close; fetch_bars walks back
+day-by-day until it finds an end date the API accepts.
 
 Usage:
     python3 backtest.py                          # trend-pullback baseline since 2016
@@ -24,6 +26,8 @@ import argparse
 import json
 import os
 import sys
+import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -64,23 +68,91 @@ def api_get(base_url, path):
         return json.loads(resp.read().decode())
 
 
-def fetch_bars(symbol, start):
-    """Fetch split-adjusted daily bars (SIP feed), paginating until exhausted."""
-    base = os.environ.get("APCA_DATA_BASE_URL", "https://data.alpaca.markets").rstrip("/")
-    end = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+class RecentSipBlocked(Exception):
+    """Free-tier SIP data for the most recent session(s) is not queryable yet."""
+
+
+def _is_recent_sip_error(err):
+    if not isinstance(err, urllib.error.HTTPError) or err.code != 403:
+        return False
+    try:
+        body = err.read().decode(errors="replace")
+    except Exception:
+        return False
+    return "does not permit querying recent SIP data" in body
+
+
+def _get_with_retry(base, path, attempts=4):
+    """GET with backoff on transient 403/429 (free-plan burst throttling).
+
+    Raises RecentSipBlocked immediately for the free-tier 'recent SIP data'
+    restriction — that 403 is not transient; the caller must use an older end date.
+    """
+    last_err = None
+    for a in range(attempts):
+        try:
+            return api_get(base, path)
+        except urllib.error.HTTPError as e:
+            if _is_recent_sip_error(e):
+                raise RecentSipBlocked() from e
+            if e.code not in (403, 429) or a == attempts - 1:
+                raise
+            last_err = e
+            time.sleep(5 * (a + 1))
+    raise last_err
+
+
+def _fetch_range(base, symbol, start, end):
+    """Fetch all split-adjusted daily bars for one explicit end date."""
     bars, token = [], None
     while True:
         url = (f"/v2/stocks/{symbol}/bars?feed=sip&timeframe=1Day"
                f"&start={start}&end={end}&adjustment=split&limit=10000")
         if token:
             url += f"&page_token={token}"
-        data = api_get(base, url)
+        data = _get_with_retry(base, url)
         chunk = data.get("bars") or []
         bars.extend(chunk)
         token = data.get("next_page_token")
         if not token:
             break
     return [{"t": b["t"][:10], "o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"]} for b in bars]
+
+
+def fetch_bars(symbol, start):
+    """Fetch split-adjusted daily bars (SIP feed), paginating until exhausted.
+
+    Free-tier SIP access blocks 'recent' data: the docs say end must be >=15 min
+    in the past, but in practice the most recent completed session stays locked
+    for hours after close (observed 2026-12-09: Monday's bars 403'd until ~03:00 UTC).
+    So walk back day-by-day from yesterday until the API accepts the end date.
+
+    Results are cached on disk per (symbol, start, end-date) — daily data only
+    changes once a day, so repeat runs are instant and put no extra load on the
+    free API quota.
+    """
+    base = os.environ.get("APCA_DATA_BASE_URL", "https://data.alpaca.markets").rstrip("/")
+    now_utc = datetime.now(timezone.utc)
+
+    cache_dir = os.path.join(HERE, "cache")
+    os.makedirs(cache_dir, exist_ok=True)
+
+    last_err = None
+    for days_back in range(1, 5):  # yesterday .. 4 days ago
+        end = (now_utc - timedelta(days=days_back)).strftime("%Y-%m-%d")
+        cache_path = os.path.join(cache_dir, f"{symbol}_{start}_{end}.json")
+        if os.path.exists(cache_path):
+            with open(cache_path) as f:
+                return json.load(f)
+        try:
+            result = _fetch_range(base, symbol, start, end)
+        except RecentSipBlocked as e:
+            last_err = e
+            continue
+        with open(cache_path, "w") as f:
+            json.dump(result, f)
+        return result
+    raise last_err if last_err else RuntimeError(f"no usable end date for {symbol}")
 
 
 def sma(values, n):
@@ -132,10 +204,14 @@ def prepare_indicators(universe_data):
     return out
 
 
-def simulate(universe_data, start_date, strategy=None, sl=None, tp=None, max_hold=None):
+def simulate(universe_data, start_date, strategy=None, sl=None, tp=None, max_hold=None,
+             start_equity=START_EQUITY, monthly_deposit=0.0):
     """Event-driven daily simulation for one strategy on a shared cash-only account.
 
-    Returns (final_equity, max_drawdown, trades).
+    `monthly_deposit` adds dollars to the account at the first trading day of each
+    calendar month (starting the month AFTER the start date).
+
+    Returns (final_equity, max_drawdown, trades, total_contributed).
     """
     strat = strategy or TrendPullback()
     ind = prepare_indicators(universe_data)
@@ -146,8 +222,10 @@ def simulate(universe_data, start_date, strategy=None, sl=None, tp=None, max_hol
     all_days = sorted({b["t"] for bars in universe_data.values() for b in bars})
     idx = {sym: {b["t"]: i for i, b in enumerate(bars)} for sym, bars in universe_data.items()}
 
-    equity = START_EQUITY
-    cash = START_EQUITY
+    equity = start_equity
+    cash = start_equity
+    total_contributed = start_equity
+    last_dep_month = start_date[:7]  # no deposit in the starting month
     positions = {}   # sym -> dict(entry, shares, stop, tp, bars_held, cost_basis)
     pending_entries = []
     trades = []
@@ -157,6 +235,14 @@ def simulate(universe_data, start_date, strategy=None, sl=None, tp=None, max_hol
     for day in all_days:
         if day < start_date:
             continue
+
+        # Monthly contribution on the first trading day of each new calendar month
+        m = day[:7]
+        if monthly_deposit > 0 and m != last_dep_month:
+            cash += monthly_deposit
+            equity += monthly_deposit
+            total_contributed += monthly_deposit
+            last_dep_month = m
 
         # 1) Execute pending entries at today's open
         for sym in list(pending_entries):
@@ -241,17 +327,22 @@ def simulate(universe_data, start_date, strategy=None, sl=None, tp=None, max_hol
                        "reason": "eod", "ret_pct": (exit_price / pos["entry"] - 1) * 100,
                        "bars_held": pos["bars_held"]})
 
-    return equity, max_dd, trades
+    return equity, max_dd, trades, total_contributed
 
 
-def metrics(equity, max_dd, trades, start_equity=START_EQUITY):
-    """Compact performance summary used by report/compare/robustness."""
+def metrics(equity, max_dd, trades, start_equity=START_EQUITY, contributed=None):
+    """Compact performance summary used by report/compare/robustness.
+
+    `contributed` (total dollars invested incl. contributions) overrides the
+    return base when the account received deposits over time.
+    """
+    base = contributed if contributed is not None else start_equity
     wins = [t for t in trades if t["pnl"] > 0]
     losses = [t for t in trades if t["pnl"] <= 0]
     gw = sum(t["pnl"] for t in wins)
     gl = -sum(t["pnl"] for t in losses)
     return {
-        "ret": (equity / start_equity - 1) * 100,
+        "ret": (equity / base - 1) * 100,
         "dd": max_dd * 100,
         "n": len(trades),
         "wr": len(wins) / len(trades) * 100 if trades else 0.0,
@@ -259,17 +350,21 @@ def metrics(equity, max_dd, trades, start_equity=START_EQUITY):
     }
 
 
-def report(equity, max_dd, trades, bench_ret, strategy=None, sl=None, tp=None, max_hold=None):
+def report(equity, max_dd, trades, bench_ret, strategy=None, sl=None, tp=None,
+           max_hold=None, start_equity=START_EQUITY, contributed=None):
     strat = strategy or TrendPullback()
-    m = metrics(equity, max_dd, trades)
-    total_pnl = equity - START_EQUITY
+    base = contributed if contributed is not None else start_equity
+    m = metrics(equity, max_dd, trades, contributed=contributed)
+    total_pnl = equity - base
 
     print("=" * 64)
     print(f"BACKTEST: {strat.name} — {strat.description}")
-    print(f"$2k cash-only | SL {sl:.0%} / TP {tp:.0%} / max {max_hold} bars "
+    print(f"${start_equity:,.0f} start cash-only | SL {sl:.0%} / TP {tp:.0%} / max {max_hold} bars "
           f"| 1% risk, max 3 positions, 5bps/side")
+    if contributed is not None and contributed != start_equity:
+        print(f"Total invested: ${contributed:,.0f} (start + monthly contributions)")
     print("=" * 64)
-    print(f"Final equity:      ${equity:,.2f}   ({total_pnl:+,.2f}, {m['ret']:+.1f}%)")
+    print(f"Final equity:      ${equity:,.2f}   ({total_pnl:+,.2f}, {m['ret']:+.1f}% on invested)")
     if bench_ret is not None:
         print(f"Benchmark SPY B&H: {bench_ret:+.1f}% over same period (price-only, no dividends)")
     print(f"Max drawdown:      {m['dd']:.1f}%")
@@ -307,6 +402,10 @@ def main():
     ap.add_argument("--sl", type=float, default=None, help="override stop loss fraction")
     ap.add_argument("--tp", type=float, default=None, help="override take profit fraction")
     ap.add_argument("--max-hold", type=int, default=None, help="override time stop in bars")
+    ap.add_argument("--equity", type=float, default=START_EQUITY,
+                    help=f"starting account size (default {START_EQUITY:,.0f})")
+    ap.add_argument("--monthly-deposit", type=float, default=0.0,
+                    help="dollar contribution added at the start of each month")
     args = ap.parse_args()
 
     load_env()
@@ -333,13 +432,15 @@ def main():
         i0 = next(i for i, b in enumerate(spy) if b["t"] == first_day)
         bench_ret = (spy[-1]["c"] / spy[i0]["o"] - 1) * 100
 
-    equity, max_dd, trades = simulate(data, args.start, strategy=strat,
-                                      sl=args.sl, tp=args.tp, max_hold=args.max_hold)
+    equity, max_dd, trades, contributed = simulate(
+        data, args.start, strategy=strat, sl=args.sl, tp=args.tp, max_hold=args.max_hold,
+        start_equity=args.equity, monthly_deposit=args.monthly_deposit)
     eff_sl = strat.stop_pct if args.sl is None else args.sl
     eff_tp = strat.tp_pct if args.tp is None else args.tp
     eff_hold = strat.max_hold if args.max_hold is None else args.max_hold
     report(equity, max_dd, trades, bench_ret, strategy=strat,
-           sl=eff_sl, tp=eff_tp, max_hold=eff_hold)
+           sl=eff_sl, tp=eff_tp, max_hold=eff_hold,
+           start_equity=args.equity, contributed=contributed)
 
 
 if __name__ == "__main__":
