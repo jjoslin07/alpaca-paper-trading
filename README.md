@@ -90,6 +90,7 @@ Data: Alpaca Market Data API v2, `feed=sip` (full market), split-adjusted daily 
 python3 paper_trader.py scan                          # trend portfolio: signals + status; AUTO-EXECUTES entries & exits
 python3 paper_trader.py scan --no-auto                # report-only, no execution
 python3 paper_trader.py scan --strategy momentum      # any registered strategy (strategies.py)
+python3 paper_trader.py scan --strategy all           # every portfolio in sequence (what the daily job runs)
 python3 paper_trader.py open AAPL                     # record an entry for the selected portfolio
 python3 paper_trader.py close AAPL --reason stop      # record an exit
 python3 paper_trader.py status --strategy rsi         # equity, journal stats, loss-limit check
