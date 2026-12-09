@@ -45,6 +45,7 @@ import json
 import os
 import smtplib
 import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -151,35 +152,67 @@ def alpaca_request(method, path, payload=None):
         raise RuntimeError(f"Alpaca API {e.code}: {e.read().decode()}") from e
 
 
+def _settle_order(order, timeout=10.0):
+    """Wait for a market order to settle.
+
+    Paper fills can lag the POST response by a few seconds (the API returns
+    status 'new' and fills moments later), so poll briefly before treating a
+    non-filled order as a failure — that's what lets us tell 'market closed'
+    apart from normal fill latency without queueing anything overnight.
+    """
+    if order.get("status") == "filled" and order.get("filled_avg_price"):
+        return order
+    deadline = time.time() + timeout
+    while True:
+        o = alpaca_request("GET", f"/v2/orders/{order['id']}")
+        if o.get("status") in ("filled", "canceled", "expired") or time.time() >= deadline:
+            return o
+        time.sleep(0.5)
+
+
+def _cancel_quietly(order_id):
+    try:
+        alpaca_request("DELETE", f"/v2/orders/{order_id}")
+    except RuntimeError:
+        pass  # already canceled/expired
+
+
 def mirror_buy(sym, notional):
-    """Market buy of $notional; must fill immediately (open session). Returns (price, qty)."""
+    """Market buy of $notional; must fill promptly (open session). Returns (price, qty)."""
     order = alpaca_request("POST", "/v2/orders", {
         "symbol": sym, "side": "buy", "type": "market",
         "time_in_force": "day", "notional": f"{notional:.2f}",
     })
+    order = _settle_order(order)
     if order.get("status") != "filled" or not order.get("filled_avg_price"):
-        alpaca_request("DELETE", f"/v2/orders/{order['id']}")
-        raise RuntimeError(f"Order {order['id']} did not fill immediately (market closed?) — canceled.")
+        _cancel_quietly(order["id"])
+        raise RuntimeError(f"Order {order['id']} did not fill promptly (market closed?) — canceled.")
     return float(order["filled_avg_price"]), float(order["filled_qty"])
 
 
 def mirror_sell(sym, qty):
-    """Market sell of qty shares; must fill immediately. Returns fill price."""
+    """Market sell of qty shares; must fill promptly. Returns fill price.
+
+    `qty` is the broker-reported quantity string, passed through verbatim —
+    never round it: rounding UP makes Alpaca reject the order (requested > held).
+    """
     order = alpaca_request("POST", "/v2/orders", {
         "symbol": sym, "side": "sell", "type": "market",
-        "time_in_force": "day", "qty": f"{qty:.6f}",
+        "time_in_force": "day", "qty": str(qty),
     })
+    order = _settle_order(order)
     if order.get("status") != "filled" or not order.get("filled_avg_price"):
-        alpaca_request("DELETE", f"/v2/orders/{order['id']}")
-        raise RuntimeError(f"Order {order['id']} did not fill immediately (market closed?) — canceled.")
+        _cancel_quietly(order["id"])
+        raise RuntimeError(f"Order {order['id']} did not fill promptly (market closed?) — canceled.")
     return float(order["filled_avg_price"])
 
 
 def alpaca_position_qty(sym):
+    """Broker-reported position qty as a string (full precision, no rounding)."""
     positions = alpaca_request("GET", f"/v2/positions?symbol={sym}")
     if not positions:
-        return 0.0
-    return float(positions[0]["qty"])
+        return "0"
+    return str(positions[0]["qty"])
 
 
 class _Tee:
@@ -499,11 +532,11 @@ def execute_close(state, strategy_name, sym, reason="manual", mirror=False):
         src = "virtual"
     else:
         qty = alpaca_position_qty(sym)
-        if qty <= 0:
+        if float(qty) <= 0:
             raise RuntimeError(f"No {sym} position in Alpaca paper to mirror-close.")
-        print(f"Placing mirror market sell of {qty:.4f} {sym} in Alpaca paper ...")
+        print(f"Placing mirror market sell of {qty} {sym} in Alpaca paper ...")
         px = mirror_sell(sym, qty)
-        proceeds = qty * px
+        proceeds = float(qty) * px
         src = "Alpaca fill"
     pnl = proceeds - p["cost_basis"]
     state["cash"] += proceeds
