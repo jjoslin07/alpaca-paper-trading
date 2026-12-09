@@ -3,10 +3,10 @@
 <!--
   Daily paper-trading scan (macOS launchd agent).
 
-  Runs ALL strategy portfolios (virtual-only, no Alpaca mirroring) with a
-  combined email at 6:35 AM local time, Monday-Friday — five minutes after the
-  US market open. If you later want one portfolio mirrored to Alpaca paper,
-  add --mirror for that specific agent. Local time means DST is handled
+  Runs ALL portfolios with a combined email at 6:35 AM local time,
+  Monday-Friday — five minutes after the US market open. The signal strategies
+  (trend, momentum, rsi) run virtual-only; the SPY DCA portfolio is mirrored to
+  the Alpaca paper account (--mirror dca). Local time means DST is handled
   automatically. If the Mac is asleep at 6:35, launchd runs it on wake.
   Non-trading days (holidays) are harmless: any order that would queue is
   auto-cancelled by the script's immediate-fill guard.
@@ -32,6 +32,8 @@
         <string>scan</string>
         <string>--strategy</string>
         <string>all</string>
+        <string>--mirror</string>
+        <string>dca</string>
         <string>--email</string>
     </array>
     <key>WorkingDirectory</key>

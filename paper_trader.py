@@ -6,6 +6,13 @@ Each strategy gets its OWN virtual $10,000 portfolio in a separate state file
 strategies can be validated side-by-side without interfering. Entry/exit rules
 come from the strategy definition; sizing is 1% equity risk per trade.
 
+A fourth portfolio, "dca", runs the SPY dollar-cost-averaging benchmark as a
+live portfolio: $10k initial + $100 on the first open session of each month,
+held forever (no exits by design). It is exempt from the daily loss limit —
+DCA buys regardless of short-term P&L, which is the point. The scheduled job
+mirrors ONLY this portfolio to the Alpaca paper account (--mirror dca); the
+signal strategies stay virtual-only.
+
 Commands:
     python3 paper_trader.py scan                 # signals + status; AUTO-EXECUTES entries
                                                  # and stop/TP/signal exits (--no-auto for
@@ -15,11 +22,13 @@ Commands:
     python3 paper_trader.py status               # account summary + daily loss-limit check
 
 Options (after the subcommand, e.g. `scan --strategy momentum`):
-    --strategy NAME   which portfolio to run: a strategy name, or "all" to run
-                      every registered portfolio in sequence (default: trend)
-    --mirror          also place real orders in your Alpaca paper account. OFF by
-                      default so multiple portfolios never mix in one broker account.
-                      (The scheduled morning job runs all portfolios virtual-only.)
+    --strategy NAME   which portfolio to run: a strategy name, "dca", or "all"
+                      to run every portfolio in sequence (default: trend)
+    --mirror [NAMES]  also place real orders in your Alpaca paper account. OFF by
+                      default so multiple portfolios never mix in one broker
+                      account. Bare `--mirror` mirrors the selected portfolio(s);
+                      `--mirror dca` with `--strategy all` mirrors only DCA.
+                      (The scheduled morning job runs --mirror dca.)
 
 Mirroring requires an open regular session — if a market order would queue,
 it is auto-cancelled and nothing is recorded; retry at the open. When
@@ -48,6 +57,11 @@ from backtest import api_get, fetch_bars, load_env, prepare_indicators  # noqa: 
 from strategies import STRATEGIES, get_strategy  # noqa: E402
 
 UNIVERSE = ["SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL"]
+PORTFOLIOS = sorted(STRATEGIES) + ["dca"]  # dca is not a signal strategy (see below)
+
+DCA_SYMBOL = "SPY"
+DCA_INITIAL = 10000.0   # initial investment, matches the backtest funding
+DCA_MONTHLY = 100.0     # added on the first open session of each month
 
 START_EQUITY = 10000.0
 RISK_FRACTION = 0.01
@@ -69,6 +83,11 @@ def load_state(strategy_name):
     if os.path.exists(path):
         with open(path) as f:
             return json.load(f)
+    if strategy_name == "dca":
+        # DCA starts empty; the initial $10k arrives as a contribution (deposit),
+        # matching how monthly deposits are funded in the backtest.
+        return {"starting_equity": 0.0, "cash": 0.0, "positions": {}, "trades": [],
+                "daily_realized_pnl": {}, "contributions": []}
     return {"starting_equity": START_EQUITY, "cash": START_EQUITY,
             "positions": {}, "trades": [], "daily_realized_pnl": {}}
 
@@ -80,6 +99,24 @@ def save_state(state, strategy_name):
 
 def equity_of(state):
     return state["cash"] + sum(p["cost_basis"] for p in state["positions"].values())
+
+
+def mirror_enabled(args, name):
+    """--mirror is off by default; bare --mirror mirrors the selected portfolio(s);
+    `--mirror dca` with --strategy all mirrors only the named portfolios."""
+    if not args.mirror:
+        return False
+    if args.mirror == "*":
+        return True
+    return name in [s.strip() for s in args.mirror.split(",")]
+
+
+def market_open():
+    try:
+        return bool(alpaca_request("GET", "/v2/clock").get("is_open"))
+    except Exception as e:
+        print(f"  clock check failed ({e}) — treating market as closed")
+        return False
 
 
 def latest_price(sym):
@@ -216,7 +253,7 @@ def check_entry_signals(strat, ind):
 
 def cmd_scan(args):
     if args.strategy == "all":
-        for name in sorted(STRATEGIES):
+        for name in PORTFOLIOS:
             print("\n" + "#" * 64)
             print(f"# PORTFOLIO: {name}")
             print("#" * 64)
@@ -231,13 +268,16 @@ def cmd_scan(args):
 
 
 def _cmd_scan_one(args):
+    if args.strategy == "dca":
+        return _cmd_scan_dca(args)
     state = load_state(args.strategy)
     strat = get_strategy(args.strategy)
+    mirror_on = mirror_enabled(args, args.strategy)
     print("=" * 64)
     print(f"PAPER TRADER — {today()} | strategy: {strat.name} "
           f"(virtual ${state['starting_equity']:,.0f})")
     mode = "AUTO-EXECUTE entries/exits" if not args.no_auto else "report-only (--no-auto)"
-    mirror = "ON (Alpaca paper)" if args.mirror else "off (virtual only)"
+    mirror = "ON (Alpaca paper)" if mirror_on else "off (virtual only)"
     print(f"scan: {mode} | Alpaca mirror: {mirror}")
     print("=" * 64)
 
@@ -299,13 +339,13 @@ def _cmd_scan_one(args):
                 if len(state["positions"]) >= MAX_POSITIONS:
                     break
                 try:
-                    if execute_entry(state, args.strategy, strat, sym, mirror=args.mirror):
+                    if execute_entry(state, args.strategy, strat, sym, mirror=mirror_on):
                         changed = True
                 except RuntimeError as e:
                     print(f"  {sym}: entry not executed — {e}")
         for sym, reason in exit_flags.items():
             try:
-                if execute_close(state, args.strategy, sym, reason=reason, mirror=args.mirror):
+                if execute_close(state, args.strategy, sym, reason=reason, mirror=mirror_on):
                     changed = True
             except RuntimeError as e:
                 print(f"  {sym}: exit not executed — {e}")
@@ -321,6 +361,104 @@ def _cmd_scan_one(args):
           f"unrealized {unreal:+,.2f}) | daily limit -${DAILY_LOSS_LIMIT:,.0f}")
     if day_total <= -DAILY_LOSS_LIMIT:
         print("*** DAILY LOSS LIMIT HIT — NO NEW TRADES TODAY. Close out and stop. ***")
+
+
+def _dca_contribute(state, amount, label, mirror=False):
+    """Buy $amount of SPY; each contribution is a deposit (new money), and buys
+    accumulate into the single DCA position at a weighted-average entry."""
+    if not mirror:
+        px = latest_price(DCA_SYMBOL) * (1 + COST_PER_SIDE)
+        shares = amount / px
+        cost = amount
+        src = "virtual"
+    else:
+        print(f"Placing mirror market buy of ~${amount:,.2f} {DCA_SYMBOL} in Alpaca paper ...")
+        px, shares = mirror_buy(DCA_SYMBOL, amount)
+        cost = shares * px
+        src = "Alpaca fill"
+    state["cash"] += amount  # contribution arrives as new money (as in the backtest)
+    pos = state["positions"].get(DCA_SYMBOL)
+    if pos:
+        total_shares = pos["shares"] + shares
+        pos["entry"] = (pos["cost_basis"] + cost) / total_shares
+        pos["shares"] = total_shares
+        pos["cost_basis"] += cost
+    else:
+        state["positions"][DCA_SYMBOL] = {
+            "entry": px, "shares": shares, "cost_basis": cost,
+            "stop": None, "tp": None, "opened": today(), "strategy": "dca",
+        }
+    state["cash"] -= cost
+    state.setdefault("contributions", []).append(
+        {"date": today(), "amount": amount, "label": label})
+    state["last_contribution_month"] = today()[:7]
+    print(f"CONTRIBUTED ${cost:,.2f} {DCA_SYMBOL} [{src}] @ ${px:,.2f} "
+          f"({shares:.4f} sh) — {label}")
+    return True
+
+
+def _cmd_scan_dca(args):
+    """SPY DCA portfolio: $10k initial + $100 on the first open session of each
+    month, held forever. No exits and exempt from the daily loss limit — buying
+    through drawdowns is the strategy."""
+    state = load_state("dca")
+    mirror_on = mirror_enabled(args, "dca")
+    print("=" * 64)
+    print(f"PAPER TRADER — {today()} | portfolio: dca (SPY buy & hold, $10k + $100/mo)")
+    mode = "AUTO-EXECUTE contributions" if not args.no_auto else "report-only (--no-auto)"
+    mirror = "ON (Alpaca paper)" if mirror_on else "off (virtual only)"
+    print(f"scan: {mode} | Alpaca mirror: {mirror}")
+    print("=" * 64)
+
+    px = None
+    if DCA_SYMBOL in state["positions"]:
+        p = state["positions"][DCA_SYMBOL]
+        try:
+            px = latest_price(DCA_SYMBOL)
+        except Exception as e:
+            print(f"  {DCA_SYMBOL}: price error ({e})")
+        upl = (px / p["entry"] - 1) * p["cost_basis"] if px else 0.0
+        print(f"\nHOLDING {DCA_SYMBOL}: {p['shares']:.4f} sh @ avg ${p['entry']:,.2f} "
+              f"(cost ${p['cost_basis']:,.2f})" + (f"  uP&L ${upl:+,.2f}" if px else ""))
+        print("No exits by design — DCA holds through everything.")
+    else:
+        print(f"\nNo {DCA_SYMBOL} position yet — initial ${DCA_INITIAL:,.0f} contribution "
+              f"pending the first open session.")
+
+    contribs = state.get("contributions", [])
+    if contribs:
+        total_in = sum(c["amount"] for c in contribs)
+        print(f"Contributions: {len(contribs)} so far, ${total_in:,.0f} invested "
+              f"(last month {state.get('last_contribution_month')})")
+    else:
+        print("Contributions: none yet.")
+
+    changed = False
+    if not args.no_auto:
+        if market_open():
+            cur_month = today()[:7]
+            last_month = state.get("last_contribution_month")
+            try:
+                if last_month is None:
+                    _dca_contribute(state, DCA_INITIAL, "initial", mirror=mirror_on)
+                    changed = True
+                elif cur_month != last_month:
+                    _dca_contribute(state, DCA_MONTHLY, f"monthly {cur_month}",
+                                    mirror=mirror_on)
+                    changed = True
+            except RuntimeError as e:
+                print(f"  contribution not executed — {e} (will retry next open session)")
+        else:
+            print("\nMarket closed — contributions deferred to the next open session.")
+    if changed:
+        save_state(state, "dca")
+
+    # P&L: unrealized only (DCA never sells), no loss-limit gate by design
+    realized_today = state["daily_realized_pnl"].get(today(), 0.0)
+    p = state["positions"].get(DCA_SYMBOL)
+    unreal = ((px or p["entry"]) / p["entry"] - 1) * p["cost_basis"] if (p and px) else 0.0
+    print(f"\nToday's P&L: ${realized_today + unreal:+,.2f} "
+          f"(unrealized {unreal:+,.2f}) | loss limit exempt by design")
 
 
 def execute_entry(state, strategy_name, strat, sym, mirror=False):
@@ -379,6 +517,8 @@ def execute_close(state, strategy_name, sym, reason="manual", mirror=False):
 
 
 def cmd_open(args):
+    if args.strategy == "dca":
+        sys.exit("The DCA portfolio is managed automatically by `scan` — no manual open/close.")
     state = load_state(args.strategy)
     strat = get_strategy(args.strategy)
     sym = args.symbol.upper()
@@ -392,6 +532,8 @@ def cmd_open(args):
 
 
 def cmd_close(args):
+    if args.strategy == "dca":
+        sys.exit("The DCA portfolio is managed automatically by `scan` — no manual open/close.")
     state = load_state(args.strategy)
     sym = args.symbol.upper()
     if sym not in state["positions"]:
@@ -405,7 +547,6 @@ def cmd_close(args):
 
 def cmd_status(args):
     state = load_state(args.strategy)
-    strat = get_strategy(args.strategy)
     eq = equity_of(state)
     trades = state["trades"]
     wins = [t for t in trades if t["pnl"] > 0]
@@ -413,16 +554,26 @@ def cmd_status(args):
     gw, gl = sum(t["pnl"] for t in wins), -sum(t["pnl"] for t in losses)
     pf = gw / gl if gl > 0 else float("inf")
 
+    is_dca = args.strategy == "dca"
+    label = ("portfolio: dca (SPY buy & hold, $10k + $100/mo)" if is_dca
+             else f"strategy: {get_strategy(args.strategy).name}")
     print("=" * 64)
-    print(f"PAPER TRADER STATUS — {today()} | strategy: {strat.name}")
+    print(f"PAPER TRADER STATUS — {today()} | {label}")
     print("=" * 64)
-    print(f"Equity: ${eq:,.2f} ({(eq / START_EQUITY - 1) * 100:+.1f}% vs start) | "
-          f"Cash: ${state['cash']:,.2f}")
+    if is_dca:
+        invested = sum(c["amount"] for c in state.get("contributions", []))
+        ret = (eq / invested - 1) * 100 if invested else 0.0
+        print(f"Equity: ${eq:,.2f} ({ret:+.1f}% on ${invested:,.0f} contributed) | "
+              f"Cash: ${state['cash']:,.2f}")
+    else:
+        print(f"Equity: ${eq:,.2f} ({(eq / START_EQUITY - 1) * 100:+.1f}% vs start) | "
+              f"Cash: ${state['cash']:,.2f}")
     if state["positions"]:
         print("Open positions:")
         for sym, p in sorted(state["positions"].items()):
-            print(f"  {sym:<8} entry ${p['entry']:,.2f} ({p['opened']}) "
-                  f"stop ${p['stop']:,.2f} / tp ${p['tp']:,.2f}")
+            exits = ("hold — no exits by design" if p.get("stop") is None
+                     else f"stop ${p['stop']:,.2f} / tp ${p['tp']:,.2f}")
+            print(f"  {sym:<8} entry ${p['entry']:,.2f} ({p['opened']}) {exits}")
     else:
         print("No open positions.")
     if trades:
@@ -440,10 +591,13 @@ def main():
     load_env()
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--strategy", default="trend",
-                        choices=sorted(STRATEGIES) + ["all"],
-                        help="portfolio to use, or 'all' for every strategy (default: trend)")
-    common.add_argument("--mirror", action="store_true",
-                        help="also place orders in your Alpaca paper account")
+                        choices=PORTFOLIOS + ["all"],
+                        help="portfolio to use, or 'all' for every portfolio (default: trend)")
+    common.add_argument("--mirror", nargs="?", const="*", default=None,
+                        metavar="NAME[,NAME...]",
+                        help="also place orders in your Alpaca paper account; bare "
+                             "--mirror mirrors the selected portfolio(s), or name specific "
+                             "ones (e.g. --mirror dca with --strategy all)")
 
     ap = argparse.ArgumentParser(description="Paper-trading companion (virtual $10k per strategy)")
     sub = ap.add_subparsers(dest="cmd", required=True)

@@ -1,6 +1,6 @@
 # Alpaca Paper Trading Toolkit
 
-A zero-dependency toolkit for **learning swing trading with real market data** — portfolio monitoring, multi-strategy backtesting, and rule-enforced paper trading via the [Alpaca](https://alpaca.markets) API. Ships three long-only strategies (trend-pullback, momentum breakout, RSI mean-reversion), each runnable as its own isolated $10k virtual portfolio. Cash-only, no margin.
+A zero-dependency toolkit for **learning swing trading with real market data** — portfolio monitoring, multi-strategy backtesting, and rule-enforced paper trading via the [Alpaca](https://alpaca.markets) API. Ships three long-only strategies (trend-pullback, momentum breakout, RSI mean-reversion), each runnable as its own isolated $10k virtual portfolio, plus an SPY dollar-cost-averaging benchmark portfolio that is mirrored to a real Alpaca paper account. Cash-only, no margin.
 
 > ⚠️ **Educational project, not financial advice.** Past performance (including backtests) does not guarantee future results. Paper trading is a simulation and does not model slippage gaps, market impact, or dividends. You are responsible for any trades you place.
 
@@ -13,7 +13,7 @@ A zero-dependency toolkit for **learning swing trading with real market data** �
 | `backtest.py` | Event-driven backtester for any registered strategy on 11 years of full-market data |
 | `robustness.py` | Parameter sweep to check results aren't an artifact of specific settings |
 | `compare.py` | Side-by-side comparison table of all registered strategies over identical data |
-| `paper_trader.py` | Per-strategy virtual $10k portfolios with live signals, journals, and hard daily loss limits |
+| `paper_trader.py` | Per-strategy virtual $10k portfolios with live signals, journals, and hard daily loss limits — plus an SPY DCA benchmark portfolio (mirrored to Alpaca paper) |
 
 Everything runs on the Python 3 standard library — no pip installs.
 
@@ -111,12 +111,20 @@ python3 paper_trader.py status --strategy rsi         # equity, journal stats, l
 ```
 
 - **`scan` is the daily driver:** it reports entry signals and position status, then automatically executes entries (respecting the 3-position cap) and closes positions that hit their stop, take-profit, strategy signal exit, or time stop. Run it each morning after the open — or just ask your agent to "scan".
-- **Alpaca mirroring is opt-in** (`--mirror`): by default all portfolios are virtual-only (priced at latest quote ± 5 bps), so multiple strategies never mix in one broker account. When enabled, orders must fill immediately during the open session — otherwise they're auto-cancelled and nothing is recorded — and the actual fill price becomes the journal's source of truth.
+- **Alpaca mirroring is opt-in and per-portfolio** (`--mirror` or `--mirror dca`): by default all portfolios are virtual-only (priced at latest quote ± 5 bps), so multiple strategies never mix in one broker account. When enabled, orders must fill immediately during the open session — otherwise they're auto-cancelled and nothing is recorded — and the actual fill price becomes the journal's source of truth.
 - **Daily loss limit: $300 (3% of starting equity) per portfolio.** When today's realized + unrealized P&L hits it, no new entries are made that day (exits still run). That rule is non-negotiable — it's what keeps a bad day from becoming a bad month.
+
+### The SPY DCA benchmark portfolio (`dca`)
+
+The fourth portfolio runs the same money flow as the backtest benchmark: **$10,000 initial + $100 on the first open session of each month**, all into SPY, held forever. It exists so you can watch the "just buy the market" alternative live alongside your strategies — and it's the only portfolio mirrored to your Alpaca paper account (the scheduled job runs `--mirror dca`), giving you a real broker-side record of the benchmark.
+
+- **No exits by design** — no stops, targets, or time limits; buying through drawdowns is the strategy. It is therefore also exempt from the daily loss limit (blocking a $100 buy because SPY dropped 3% today would defeat DCA).
+- Contributions only execute during an open regular session (checked via Alpaca's `/v2/clock`); if the market is closed or an order can't fill immediately, nothing is recorded and it retries at the next open.
+- One caveat: because mirroring shares one broker account, don't also mirror another strategy that trades SPY — the account would hold both portfolios' shares in a single position and fills couldn't be attributed. Keep DCA as the only mirrored SPY holder.
 
 ## Automated daily scan (macOS)
 
-`alpaca-scan.plist` is a launchd agent that runs **all strategy portfolios** (`scan --strategy all --email`) at **6:35 AM local time, Monday–Friday** — five minutes after the US market open. All portfolios are virtual-only by design (no Alpaca mirroring), so multiple strategies never mix in one broker account; if a strategy later graduates and you want it mirrored, add `--mirror` for that specific agent. Local time means DST is handled automatically; if the Mac is asleep at 6:35, launchd runs it on wake.
+`alpaca-scan.plist` is a launchd agent that runs **all four portfolios** (`scan --strategy all --mirror dca --email`) at **6:35 AM local time, Monday–Friday** — five minutes after the US market open. The signal strategies (trend, momentum, rsi) stay virtual-only so they never mix in one broker account; only the SPY DCA portfolio is mirrored to Alpaca paper (`--mirror dca`). If a strategy later graduates and you want it mirrored too, add its name to that flag — but see the shared-account caveat above if it trades SPY. Local time means DST is handled automatically; if the Mac is asleep at 6:35, launchd runs it on wake.
 
 The script's safety guards make unattended execution safe:
 - Entries are idempotent per symbol (re-running scan the same day can't double-open)
