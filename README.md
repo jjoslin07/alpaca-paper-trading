@@ -116,9 +116,9 @@ python3 paper_trader.py status --strategy rsi         # equity, journal stats, l
 
 ### The SPY DCA benchmark portfolio (`dca`)
 
-The fourth portfolio runs the same money flow as the backtest benchmark: **$10,000 initial + $100 on the first open session of each month**, all into SPY, held forever. It exists so you can watch the "just buy the market" alternative live alongside your strategies — and it's the only portfolio mirrored to your Alpaca paper account (the scheduled job runs `--mirror dca`), giving you a real broker-side record of the benchmark.
+The fourth portfolio is a live version of the backtest benchmark's money flow — funded at **$10,000 initial + $500 on the first open session of each month** (the backtest table above used $100/month; run `compare.py --monthly-deposit 500` to see that variant) — all into SPY, held forever. It exists so you can watch the "just buy the market" alternative live alongside your strategies — and it's the only portfolio mirrored to your Alpaca paper account (the scheduled job runs `--mirror dca`), giving you a real broker-side record of the benchmark.
 
-- **No exits by design** — no stops, targets, or time limits; buying through drawdowns is the strategy. It is therefore also exempt from the daily loss limit (blocking a $100 buy because SPY dropped 3% today would defeat DCA).
+- **No exits by design** — no stops, targets, or time limits; buying through drawdowns is the strategy. It is therefore also exempt from the daily loss limit (blocking a monthly buy because SPY dropped 3% today would defeat DCA).
 - Contributions only execute during an open regular session (checked via Alpaca's `/v2/clock`); if the market is closed or an order can't fill immediately, nothing is recorded and it retries at the next open.
 - One caveat: because mirroring shares one broker account, don't also mirror another strategy that trades SPY — the account would hold both portfolios' shares in a single position and fills couldn't be attributed. Keep DCA as the only mirrored SPY holder.
 

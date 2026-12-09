@@ -7,7 +7,7 @@ strategies can be validated side-by-side without interfering. Entry/exit rules
 come from the strategy definition; sizing is 1% equity risk per trade.
 
 A fourth portfolio, "dca", runs the SPY dollar-cost-averaging benchmark as a
-live portfolio: $10k initial + $100 on the first open session of each month,
+live portfolio: $10k initial + $500 on the first open session of each month,
 held forever (no exits by design). It is exempt from the daily loss limit —
 DCA buys regardless of short-term P&L, which is the point. The scheduled job
 mirrors ONLY this portfolio to the Alpaca paper account (--mirror dca); the
@@ -62,7 +62,7 @@ PORTFOLIOS = sorted(STRATEGIES) + ["dca"]  # dca is not a signal strategy (see b
 
 DCA_SYMBOL = "SPY"
 DCA_INITIAL = 10000.0   # initial investment, matches the backtest funding
-DCA_MONTHLY = 100.0     # added on the first open session of each month
+DCA_MONTHLY = 500.0     # added on the first open session of each month
 
 START_EQUITY = 10000.0
 RISK_FRACTION = 0.01
@@ -431,13 +431,13 @@ def _dca_contribute(state, amount, label, mirror=False):
 
 
 def _cmd_scan_dca(args):
-    """SPY DCA portfolio: $10k initial + $100 on the first open session of each
+    """SPY DCA portfolio: $10k initial + $500 on the first open session of each
     month, held forever. No exits and exempt from the daily loss limit — buying
     through drawdowns is the strategy."""
     state = load_state("dca")
     mirror_on = mirror_enabled(args, "dca")
     print("=" * 64)
-    print(f"PAPER TRADER — {today()} | portfolio: dca (SPY buy & hold, $10k + $100/mo)")
+    print(f"PAPER TRADER — {today()} | portfolio: dca (SPY buy & hold, $10k + $500/mo)")
     mode = "AUTO-EXECUTE contributions" if not args.no_auto else "report-only (--no-auto)"
     mirror = "ON (Alpaca paper)" if mirror_on else "off (virtual only)"
     print(f"scan: {mode} | Alpaca mirror: {mirror}")
@@ -588,7 +588,7 @@ def cmd_status(args):
     pf = gw / gl if gl > 0 else float("inf")
 
     is_dca = args.strategy == "dca"
-    label = ("portfolio: dca (SPY buy & hold, $10k + $100/mo)" if is_dca
+    label = ("portfolio: dca (SPY buy & hold, $10k + $500/mo)" if is_dca
              else f"strategy: {get_strategy(args.strategy).name}")
     print("=" * 64)
     print(f"PAPER TRADER STATUS — {today()} | {label}")
